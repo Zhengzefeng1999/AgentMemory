@@ -41,6 +41,7 @@ import memory_tool as mt  # noqa: E402
 from build_preload import build_preload  # noqa: E402
 
 CONFIG = mt.load_config()
+_WRITE_LOCK = threading.RLock()
 
 # ---- 飞书桥（可选） ----
 
@@ -104,40 +105,29 @@ def feishu_handle_message(msg_text, reply_to=None, cfg=None):
 # ---- daemon 核心 ----
 
 def _daemon_add(payload):
-    """进程内写入（无 spawn，无交互）。返回相对路径。"""
-    body = (payload.get("body") or "").strip()
-    title = (payload.get("title") or "").strip()
-    if not body and not title:
-        raise SystemExit("正文为空")
-    if not title:
-        first = next((l.strip() for l in body.split("\n") if l.strip()), "")
-        title = first[:30] or "untitled"
-    ok, mark_msg = mt.pre_write_security_check(title, body)
-    if not ok:
-        raise SystemExit(mark_msg)
-    mtype = payload.get("type") or mt.infer_type(title, body, payload.get("category"))[0]
-    category = payload.get("category") or mt.infer_category(title, body)
-    tags = (payload.get("tags") or "").split(",") if payload.get("tags") else mt.infer_tags(title, body)
-    secret = bool(payload.get("secret")) or bool(mark_msg)
-    meta = mt._build_meta(title, tags, category, payload.get("confidence", "medium"),
-                          payload.get("source"), secret, mtype, False)
-    # 收件箱通道：默认落 bank/inbox/，由 consolidate 提级（与 CLI capture 语义一致）
-    meta["stage"] = payload.get("stage") or mt.INBOX_SUB
-    # 冲突检测：记录但不阻塞（自动路径，ADR-0005）
-    conn = mt.get_conn(); mt.init_schema(conn)
-    conflicts = mt.find_local_conflicts(title, body, conn)
-    conn.close()
-    if conflicts:
-        meta["conflicts"] = [c["path"] for c in conflicts]
-    return mt._write_entry(meta, body)
+    """进程内写入（复用 memory_tool.capture_entry 统一真相源，带线程锁防并发写竞争）。返回相对路径。"""
+    with _WRITE_LOCK:
+        res = mt.capture_entry(
+            body=payload.get("body") or "",
+            title=payload.get("title") or "",
+            category=payload.get("category") or None,
+            mtype=payload.get("type") or None,
+            tags=payload.get("tags") or "",
+            confidence=payload.get("confidence") or "medium",
+            source=payload.get("source") or None,
+            secret=bool(payload.get("secret")),
+            stage=payload.get("stage") or mt.INBOX_SUB,
+            scope=payload.get("scope") or None,
+            applies_to=payload.get("applies_to") or payload.get("applies") or "",
+            supersedes=payload.get("supersedes") or None,
+            cwd=payload.get("cwd") or None,
+        )
+        return res["path"]
 
-def _daemon_search(q, limit=20, synthesize=False):
-    """进程内检索。直接复用 memory_tool.search_items——单一真相源。
 
-    2026-10-26：此前这里复制粘贴了一份旧检索逻辑（整串 AND + LIKE），
-    导致 CLI 的检索改进在 HTTP 路径完全不生效，且两处逻辑会持续漂移。
-    """
-    return mt.search_items(q, limit=limit)
+def _daemon_search(q, limit=20, synthesize=False, category=None, tag=None, device="all"):
+    """进程内检索。直接复用 memory_tool.search_items——单一真相源，完整透传过滤参数。"""
+    return mt.search_items(q, limit=limit, category=category, tag=tag, device=device or "all")
 
 
 def _daemon_get(entry_id, force=False):
@@ -323,7 +313,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, "path": rel})
             elif cmd == "search":
                 q = payload.get("query", "")
-                hits = _daemon_search(q, payload.get("limit", 20))
+                hits = _daemon_search(
+                    q,
+                    limit=payload.get("limit", 20),
+                    category=payload.get("category") or None,
+                    tag=payload.get("tag") or None,
+                    device=payload.get("device") or "all",
+                )
                 if payload.get("synthesize"):
                     # 冷路径：LLM 综合回答（结论带来源，见 memory_tool._synthesize）
                     out = _daemon_synthesize(q, hits)
@@ -331,7 +327,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send(200, {"ok": True, "hits": hits})
             elif cmd == "get":
-                result = _daemon_get(payload.get("id", ""), bool(payload.get("force", False)))
+                with _WRITE_LOCK:
+                    result = _daemon_get(payload.get("id", ""), bool(payload.get("force", False)))
                 self._send(200, {"ok": True, **result})
             else:
                 self._send(400, {"error": f"unknown cmd {cmd}"})

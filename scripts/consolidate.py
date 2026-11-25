@@ -30,11 +30,18 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 sys.path.insert(0, SCRIPTS)
 
 from memory_tool import (  # noqa: E402
-    BANK_DIR, CATEGORY_DIRS, INBOX_DIR, INDEX_DB, _utf8, all_entry_files, apply_usage_signals,
-    build_frontmatter, entry_rel_path, get_conn, init_schema, is_inbox, load_config, now_str,
-    parse_frontmatter, rebuild_index, title_similarity, usage_signals,
+    BANK_DIR, CATEGORY_DIRS, INBOX_DIR, INDEX_DB, _body_hash, _utf8, all_entry_files,
+    apply_usage_signals, build_frontmatter, entry_rel_path, get_conn, init_schema, is_inbox,
+    load_config, now_str, parse_frontmatter, rebuild_index, title_similarity, usage_signals,
 )
 from security_rules import scan_text  # noqa: E402
+
+# 机器溯源/维度标签前缀：不参与 Skill 候选模式统计
+_MACHINE_TAG_PREFIXES = ("device:", "scope:", "agent:", "project:")
+
+
+def _is_machine_tag(tag):
+    return str(tag or "").strip().lower().startswith(_MACHINE_TAG_PREFIXES)
 
 # 双信号参数（ADR-0003）
 # 由 config.json 的 consolidate.stale_*_days 覆盖；缺省时用这里的兜底值。
@@ -159,13 +166,14 @@ def promote_inbox(entries, verbose=True):
     agent 自动捕获先落 inbox，只有经过 consolidate 这一道才进 curated 层。
 
     去重规则（零 LLM，热路径语义）：
-      - 正文指纹与 curated 条目完全相同 → 判为重复导入，inbox 副本删除并把来源记进
-        superseded_by 字段的对端不动（不做 destructive 覆盖，只在日志/CONFLICTS 里报）
+      - 正文指纹与 curated 条目完全相同 → 不提级，记入 conflicts 并计为 duplicate（不做 destructive 覆盖）
       - 标题与 curated 条目 2-gram 相似 ≥0.9 → **不提级**，写 conflicts 指过去，
         留给人工 --supersedes 或 llm 模式裁决（避免多版本并存继续累积）
-      - 其余 → 移进对应 category 目录，stage 标记移除
+      - 其余 → 移进对应 category 目录，stage 标记移除，并迁移 INDEX.db 中的 uid/path
+        以保留 inbox 期间累计的 hits/last_accessed 使用信号
     """
     curated = [e for e in entries if not is_inbox(e["rel"]) and e["meta"].get("status") == "active"]
+    curated_hashes = {_body_hash(c["body"]): c["rel"] for c in curated if c.get("body", "").strip()}
     stats = {"promoted": 0, "duplicate": 0, "conflict": 0}
     if not os.path.isdir(INBOX_DIR):
         return stats
@@ -173,7 +181,17 @@ def promote_inbox(entries, verbose=True):
         if e["meta"].get("status") != "active":
             continue
         meta, body = e["meta"], e["body"]
-        dup = None
+        bh = _body_hash(body) if body.strip() else ""
+        dup = curated_hashes.get(bh) if bh else None
+        if dup:
+            if dup not in (meta.get("conflicts") or []):
+                meta["conflicts"] = list(meta.get("conflicts") or []) + [dup]
+                with open(e["path"], "w", encoding="utf-8") as f:
+                    f.write(build_frontmatter(meta, body))
+            stats["duplicate"] += 1
+            if verbose:
+                print(f"  [inbox 正文重复] {e['rel']} == {dup}（未提级）")
+            continue
         near = None
         for c in curated:
             if title_similarity(meta.get("title", ""), c["meta"].get("title", "")) >= 0.9:
@@ -201,12 +219,25 @@ def promote_inbox(entries, verbose=True):
         with open(e["path"], "w", encoding="utf-8") as f:
             f.write(build_frontmatter(meta, body))
         os.replace(e["path"], dst)
-        curated.append({"path": dst, "rel": entry_rel_path(dst), "meta": meta, "body": body})
+        new_rel = entry_rel_path(dst)
+        # 迁移索引中的 uid/path，确保后续 rebuild_index 保留 inbox 期间累计的 hits/last_accessed
+        try:
+            conn = get_conn()
+            init_schema(conn)
+            new_uid = new_rel.replace("/", "__").replace(".md", "")
+            conn.execute("UPDATE entries SET uid=?, path=? WHERE path=?", (new_uid, new_rel, e["rel"]))
+            conn.commit()
+            conn.close()
+        except sqlite3.Error:
+            pass
+        curated.append({"path": dst, "rel": new_rel, "meta": meta, "body": body})
+        if bh:
+            curated_hashes[bh] = new_rel
         stats["promoted"] += 1
         if verbose:
             print(f"  [inbox→提级] {e['rel']} → {sub}/")
     if verbose and any(stats.values()):
-        print(f"  收件箱: 提级 {stats['promoted']} / 近同名留观 {stats['conflict']} / 跳过 {stats['duplicate']}")
+        print(f"  收件箱: 提级 {stats['promoted']} / 近同名留观 {stats['conflict']} / 重复跳过 {stats['duplicate']}")
     return stats
 
 
@@ -305,50 +336,72 @@ def find_stale(entries, months=6):
 
 
 def count_patterns(entries):
-    """统计 patterns 分类中的模式出现次数（按 tags 主标签）"""
+    """统计活跃 patterns 分类中的模式出现次数（排除机器溯源标签）。"""
     counter = {}
     for e in entries:
-        if e["meta"].get("category") == "patterns":
-            for t in e["meta"].get("tags", []):
-                counter[t] = counter.get(t, 0) + 1
+        meta = e["meta"]
+        if meta.get("status") != "active" or meta.get("category") != "patterns":
+            continue
+        for t in meta.get("tags", []):
+            tag = str(t or "").strip()
+            if not tag or _is_machine_tag(tag):
+                continue
+            counter[tag] = counter.get(tag, 0) + 1
     return counter
 
 
 def update_candidates(patterns_counter, threshold=3):
-    """Q11: 命中阈值模式 → CANDIDATES.md 登记。返回新增候选 tag 列表。"""
+    """Q11: 命中阈值模式 → CANDIDATES.md 登记（保留已有行、清除机器标签脏行）。返回新增候选 tag 列表。"""
     cand_path = os.path.join(BANK_DIR, "CANDIDATES.md")
-    lines = []
-    existing = []
-    if os.path.exists(cand_path):
-        with open(cand_path, encoding="utf-8") as f:
-            existing = f.readlines()
     header = ["# Skill 候选清单（CANDIDATES）\n\n",
               "> 由 consolidate.py 从 patterns.md 提炼，或人工登记。\n",
               "> consolidate --mode llm 可自动生成 SKILL.md 草稿（candidates/ 目录），审阅后启用。\n\n",
               "| # | 模式 | 出现次数 | 建议 skill | 状态 |\n",
               "|---|------|---------|-----------|------|\n"]
+    kept_rows = []
+    seen_tags = set()
+    dropped_machine = False
+    if os.path.exists(cand_path):
+        with open(cand_path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^\|\s*\d+\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|", line)
+                if not m:
+                    continue
+                tag, cnt_s, skill_s, st_s = (g.strip() for g in m.groups())
+                if _is_machine_tag(tag):
+                    dropped_machine = True
+                    continue
+                seen_tags.add(tag.lower())
+                # 同步刷新出现次数，保留人工编辑过的建议 skill 与状态
+                cnt_out = patterns_counter.get(tag, cnt_s)
+                kept_rows.append((tag, cnt_out, skill_s, st_s))
     new_tags = []
-    for i, (tag, cnt) in enumerate(sorted(patterns_counter.items(), key=lambda x: -x[1]), 1):
-        if cnt >= threshold:
-            exists = any(tag in line for line in existing if "|" in line and "模式" not in line)
-            if not exists:
-                lines.append(f"| {i} | {tag} | {cnt} | (待定) | 待审核 |\n")
-                new_tags.append(tag)
-    if lines:
+    for tag, cnt in sorted(patterns_counter.items(), key=lambda x: -x[1]):
+        if cnt >= threshold and not _is_machine_tag(tag) and tag.lower() not in seen_tags:
+            kept_rows.append((tag, cnt, "(待定)", "待审核"))
+            seen_tags.add(tag.lower())
+            new_tags.append(tag)
+    if new_tags or dropped_machine:
+        body_lines = [
+            f"| {i} | {tag} | {cnt} | {skill_s} | {st_s} |\n"
+            for i, (tag, cnt, skill_s, st_s) in enumerate(kept_rows, 1)
+        ]
         with open(cand_path, "w", encoding="utf-8") as f:
-            f.writelines(header + lines)
-        print(f"  CANDIDATES.md 新增 {len(lines)} 条候选: {new_tags}")
+            f.writelines(header + body_lines)
+        if new_tags:
+            print(f"  CANDIDATES.md 新增 {len(new_tags)} 条候选: {new_tags}")
+        elif dropped_machine:
+            print("  CANDIDATES.md 已清理机器溯源标签脏行")
     return new_tags
 
 
 def run_auto(verbose=True):
     entries = collect_entries()
-    dups = find_duplicates(entries)
     cold = find_cold(entries)
+    decayed_rels = {c["entry"]["rel"] for c in cold}
     archived_decay = apply_decay(cold, verbose)
-    stale = find_stale(entries)
-    pats = count_patterns(entries)
-    new_cands = update_candidates(pats, load_config()["consolidate"]["pattern_threshold"])
+    # 避免同一轮内先被 apply_decay 降为 low、紧接着又被 find_stale 直接归档（跳过 low 缓冲期）
+    stale = [e for e in find_stale(entries) if e["rel"] not in decayed_rels]
 
     # v1 stale 归档（保留）
     archived_old = 0
@@ -362,6 +415,13 @@ def run_auto(verbose=True):
 
     inbox_stats = promote_inbox(entries, verbose)
     rebuild_index(verbose=False)
+
+    # 衰减/归档/提级全部落盘后再做重复检测与模式统计，保证 CONFLICTS.md 与 CANDIDATES.md 反映最新真相
+    entries = collect_entries()
+    dups = find_duplicates(entries)
+    pats = count_patterns(entries)
+    threshold = int(load_config().get("consolidate", {}).get("pattern_threshold", 3))
+    new_cands = update_candidates(pats, threshold)
     write_conflicts_md(dups, verbose=verbose)
 
     if verbose:
@@ -492,15 +552,26 @@ def run_llm():
         with open(out, "w", encoding="utf-8") as f:
             f.write(f"---\ntitle: 周度提炼 insights-{stamp}\ntags: [insights, weekly]\ncategory: knowledge\nconfidence: medium\nverified_at: {datetime.date.today().isoformat()}\nstatus: active\n---\n\n# 周度提炼 {stamp}\n\n" + result + "\n")
         print(f"  已写入: {entry_rel_path(out)}")
-        # 冲突清单 → CONFLICTS.md 决策单（Q3：用户拍板）
-        if "冲突" in result:
+        # 冲突清单 → CONFLICTS.md 幂等替换 LLM 语义冲突段（跳过“无冲突/暂无”）
+        seg = ""
+        if "## 冲突清单" in result:
+            seg = result.split("## 冲突清单", 1)[1]
+            # 去掉标题余留括号说明行
+            seg = seg.split("\n", 1)[1] if "\n" in seg else ""
+            seg = seg.split("\n## ", 1)[0].strip()
+        no_conflict = (not seg) or bool(re.fullmatch(r"[-*\s]*?(?:无|暂无|无冲突|未发现[^。\n]*)[。.]?", seg))
+        if not no_conflict:
             conflicts_path = os.path.join(BANK_DIR, "CONFLICTS.md")
-            with open(conflicts_path, "a", encoding="utf-8") as f:
-                f.write(f"\n## {stamp} 冲突清单（待你决策）\n\n")
-                # 只取冲突段
-                seg = result.split("## 冲突清单")[-1].split("##")[0] if "## 冲突清单" in result else result[:800]
-                f.write(seg.strip() + "\n")
-            print(f"  冲突清单已追加: {entry_rel_path(conflicts_path)}（请审阅决策）")
+            marker = "\n## LLM 语义冲突（待你决策）\n"
+            base_txt = ""
+            if os.path.exists(conflicts_path):
+                with open(conflicts_path, encoding="utf-8") as f:
+                    base_txt = f.read()
+                if marker in base_txt:
+                    base_txt = base_txt.split(marker, 1)[0]
+            with open(conflicts_path, "w", encoding="utf-8") as f:
+                f.write(base_txt.rstrip() + "\n" + marker + f"\n> 提炼日期：{stamp}\n\n" + seg + "\n")
+            print(f"  语义冲突已更新（幂等）: {entry_rel_path(conflicts_path)}（请审阅决策）")
         rebuild_index(verbose=False)
 
     # Q11: CANDIDATES → SKILL.md 草稿

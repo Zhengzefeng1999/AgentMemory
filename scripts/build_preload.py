@@ -34,7 +34,7 @@ BUDGET_BYTES = int(os.environ.get("AGENTMEMORY_PRELOAD_BUDGET_BYTES", "14000"))
 FOOTER_MARGIN = 400
 SUMMARY_PINNED = 90   # pinned 行摘要上限（字）；超预算自动逐级压到 60/30/0
 SUMMARY_DYN = 45      # 动态行摘要上限（字）
-HITS_MIN = 5          # 进「常用层」的最低命中次数
+HITS_MIN = int(os.environ.get("AGENTMEMORY_PRELOAD_HITS_MIN", "2"))  # 进「常用层」的最低命中次数
 USEFUL_TOP = 25       # 常用层最多条数（预算优先给它）
 
 

@@ -50,6 +50,9 @@ print("===== v2.2 设备维度回归测试 =====")
 cleanup()
 
 # ── ① 写入自动打 scope + device 标签 ──
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import memory_tool as _mt  # noqa: E402
+LOCAL_DEV = _mt.get_device_name()
 rc, out, err = run("add", "--title", f"{MARK}通用经验", "--category", "knowledge",
                    "--body", f"{MARK} 水文排频公式 P=m/(n+1)，与设备无关。", "--auto")
 rc2, out2, err2 = run("search", MARK, "--json")
@@ -57,10 +60,10 @@ ok = False
 try:
     data = json.loads(out2)
     gen = next(d for d in data if "通用经验" in d["title"])
-    ok = "scope:global" in gen["tags"] and f"device:workstation" in gen["tags"]
+    ok = "scope:global" in gen["tags"] and f"device:{LOCAL_DEV}" in gen["tags"]
 except Exception:
     pass
-check("① 通用经验 → scope:global + device:workstation", ok, out2[:300])
+check(f"① 通用经验 → scope:global + device:{LOCAL_DEV}", ok, out2[:300])
 
 rc, out, err = run("add", "--title", f"{MARK}环境经验本机Anaconda", "--category", "knowledge",
                    "--body", f"{MARK} 本机 F:\\Anaconda3 缺 JPEG 编码器。", "--auto")

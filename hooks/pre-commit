@@ -1,27 +1,19 @@
 #!/bin/sh
-# AgentMemory pre-commit 钩子 v2（ADR-0002 防线③：提交前闸门）
-# 扫描全部已暂存文件：Block 级命中 → 拒绝提交（--no-verify 可绕过，需人工负责）
-# 规则与写前拦截共用 scripts/security_rules.py，保证三层一致。
+# AgentMemory pre-commit hook v2.4 (ADR-0002 Defense #3)
+# Works in both the outer AgentMemory repo and the nested bank/ git repo.
+# Uses Python --staged (-z + core.quotepath=false) so CJK filenames & spaces are scanned reliably.
 
 TOPDIR="$(git rev-parse --show-toplevel 2>/dev/null)"
-SCANNER="$TOPDIR/scripts/security_rules.py"
-fail=0
+[ -n "$TOPDIR" ] || { echo "pre-commit: unable to locate git top-level, skipping"; exit 0; }
 
-[ -n "$TOPDIR" ] || { echo "pre-commit: 无法定位仓库根目录，跳过扫描"; exit 0; }
-[ -f "$SCANNER" ] || { echo "pre-commit: security_rules.py 不存在，跳过扫描"; exit 0; }
+if [ -f "$TOPDIR/scripts/security_rules.py" ]; then
+    SCANNER="$TOPDIR/scripts/security_rules.py"
+elif [ -f "$TOPDIR/../scripts/security_rules.py" ]; then
+    SCANNER="$TOPDIR/../scripts/security_rules.py"
+else
+    echo "pre-commit: security_rules.py not found under $TOPDIR or parent, skipping" >&2
+    exit 0
+fi
 
-for file in $(git diff --cached --name-only); do
-    case "$file" in
-        .env|*.example.*|*.png|*.jpg|*.jpeg|*.gif|*.db|*.db-wal|*.db-shm|PRELOAD.md) continue ;;
-    esac
-    [ -f "$file" ] || continue
-    # Block 级命中即拒绝（security_rules.py 退出码 1 = 命中 Block；不解析中文输出，避免编码问题）
-    if ! python "$SCANNER" "$file" >/dev/null 2>&1; then
-        echo "pre-commit blocked: $file may contain a secret/credential!"
-        echo "Remove the credential first. If intentional, use: git commit --no-verify"
-        fail=1
-    fi
-done
-
-[ "$fail" -ne 0 ] && exit 1
-exit 0
+python -X utf8 "$SCANNER" --staged "$TOPDIR"
+exit $?

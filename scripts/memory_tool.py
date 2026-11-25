@@ -357,16 +357,43 @@ def init_schema(conn):
         except sqlite3.OperationalError:
             pass  # FTS5 不可用时退化
 
+_CAT_PATH_PREFIXES = (
+    ("lessons/failures/", "failures"),
+    ("lessons/corrections/", "corrections"),
+    ("lessons/patterns/", "patterns"),
+    ("user/", "user"),
+    ("projects/", "projects"),
+    ("knowledge/", "knowledge"),
+)
+
+
+def normalize_category(cat, rel=""):
+    """规范化分类名：兼容把子路径写进 category（如 lessons/failures）及空分类。"""
+    c = str(cat or "").strip().replace("\\", "/")
+    if c in CATEGORY_DIRS:
+        return c
+    if c.startswith("lessons/"):
+        tail = c.split("/", 1)[1]
+        if tail in CATEGORY_DIRS:
+            return tail
+    r = str(rel or "").replace("\\", "/")
+    for pref, norm_cat in _CAT_PATH_PREFIXES:
+        if r.startswith(pref):
+            return norm_cat
+    return c
+
+
 def index_file(conn, fp, meta, body):
     rel = entry_rel_path(fp)
     uid = rel.replace("/", "__").replace(".md", "")
     summary = _make_summary(meta, body)
     tags = ",".join(meta.get("tags", []))
     secret = 1 if meta.get("secret") else 0
+    category = normalize_category(meta.get("category", ""), rel)
     cur = conn.execute(
         "INSERT OR REPLACE INTO entries(uid, path, title, tags, category, confidence, verified_at, hits, status, source, updated_at, summary, secret, type, pinned, last_accessed, superseded_by, bodyhash, applies_to) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (uid, rel, meta.get("title", ""), tags, meta.get("category", ""),
+        (uid, rel, meta.get("title", ""), tags, category,
          meta.get("confidence", "medium"), meta.get("verified_at", ""),
          int(meta.get("hits", 0)), meta.get("status", "active"),
          meta.get("source", ""), meta.get("updated_at", now_str()), summary, secret,
@@ -569,34 +596,69 @@ def suggest_supersedes(title, conflicts, local_device=None):
 # ---- v2.2 同主题多版本检测（检索端可见性 + health 统计共用） ----
 
 def cluster_by_title(items, threshold=0.6, title_key="title", path_key="path"):
-    """按标题 2-gram 相似度对条目聚类（v2.2 P2）。
+    """按标题 2-gram 相似度对条目聚类（v2.2 P2；v2.4 预计算 bigram + 倒排索引提速百倍）。
     相似度 = max(Jaccard, containment)——后者覆盖"同前缀不同后缀"的版本演进链。
     items: dict 列表（含 title/path/verified_at）；返回 [{items, latest}]，仅含 size>1 的组。"""
-    def sim(a, b):
-        return max(title_similarity(a, b), title_containment(a, b))
     groups = []
+    bg_index = {}  # bigram -> [group_idx, ...]
     for it in items:
+        t = it[title_key]
+        na = _norm(t)
+        ga = _bigrams(t)
+        la = len(ga)
         placed = False
-        for g in groups:
-            if sim(it[title_key], g["items"][0][title_key]) >= threshold:
-                g["items"].append(it)
-                placed = True
-                break
+        if na and ga:
+            cand_idxs = set()
+            for b in ga:
+                for gi in bg_index.get(b, ()):
+                    cand_idxs.add(gi)
+            for gi in sorted(cand_idxs):
+                g = groups[gi]
+                nb, gb = g["rep_norm"], g["rep_bg"]
+                if na == nb:
+                    score = 1.0
+                else:
+                    inter = len(ga & gb)
+                    jacc = inter / (la + len(gb) - inter)
+                    cont = inter / la
+                    score = jacc if jacc >= cont else cont
+                if score >= threshold:
+                    g["items"].append(it)
+                    placed = True
+                    break
         if not placed:
-            groups.append({"items": [it]})
+            gi = len(groups)
+            groups.append({"items": [it], "rep_norm": na, "rep_bg": ga})
+            for b in ga:
+                bg_index.setdefault(b, []).append(gi)
     multi = [g for g in groups if len(g["items"]) > 1]
     for g in multi:
         g["items"].sort(key=lambda x: str(x.get("verified_at", "")))  # 旧→新
         g["latest"] = g["items"][-1]
+        g.pop("rep_norm", None)
+        g.pop("rep_bg", None)
     return multi
 
 # ---- 溯源标签（v2.1；纯本地：向上 stat 找 .git + 环境变量扫描，零子进程零网络，ADR-0005） ----
 
+def _is_pi_env(env):
+    """识别 pi 运行时环境变量，排除用户常驻的密码/凭据变量（如 PI_REMOTE_PW / PI_WEB_PASSWORD）。"""
+    for k in env:
+        if not k.startswith("PI_"):
+            continue
+        ku = k.upper()
+        if ku.endswith(("_PW", "_PASSWORD", "_PASS", "_SECRET", "_TOKEN")):
+            continue
+        return True
+    return False
+
+
 _AGENT_ENV = [
-    ("agent:pi",          lambda e: any(k.startswith("PI_") for k in e)),
+    ("agent:antigravity", lambda e: "ANTIGRAVITY_AGENT" in e or "ANTIGRAVITY_LS_ADDRESS" in e),
     ("agent:claude-code", lambda e: "CLAUDECODE" in e or "CLAUDE_CODE_ENTRYPOINT" in e),
     ("agent:codebuddy",   lambda e: any(k.startswith("CODEBUDDY_") for k in e)),
     ("agent:codex",       lambda e: "CODEX_SANDBOX" in e or any(k.startswith("CODEX_") for k in e)),
+    ("agent:pi",          _is_pi_env),
 ]
 
 # ---- v2.2 设备维度（多设备共享库：设备经验互不适用/互相污染问题） ----
@@ -610,23 +672,42 @@ def get_device_name():
         pass
     return os.environ.get("COMPUTERNAME", "unknown").strip().lower()
 
-# 环境强相关特征（写入时自动判 scope；零 LLM）
-_ENV_SCOPE_RE = re.compile(
-    "本机|[A-Za-z]:[\\\\/]|C[:/\\\\]+Users|zhengzefeng|32726|主机名|hostname|"
-    "ThinkBook|Thinkbook|285[Kk]|i5-?10400|工作机|Anaconda3|工号|电脑配置|这台|那台"
+# 环境强相关特征（写入时自动判 scope；零 LLM；v2.4 收窄避免跨机项目/共享路径误杀）
+_SHARED_PATH_RE = re.compile(r"[A-Za-z]:[/\\]+AgentMemory(?:[/\\][^\s，。；、）)]*)?", re.I)
+_ENV_SCOPE_STRONG_RE = re.compile(
+    r"ThinkBook|Thinkbook|285[Kk]|i5-?10400|工作机|Anaconda3|工号|电脑配置|主机名|hostname|"
+    r"这台机|那台机|gpu-box|PagefileOnOsVolume",
+    re.I,
 )
+_ENV_DRIVE_RE = re.compile(r"[A-Za-z]:[/\\]|C[:/\\]+Users[/\\]", re.I)
+_ENV_LOCAL_WORD_RE = re.compile(r"本机|这台|那台")
 
-def infer_scope(title, body):
-    """适用范围推断：命中环境特征 → scope:device，否则 scope:global。
-    例：'F:\\Anaconda3 的坑'→device；'水文规范公式'→global。"""
-    text = f"{title or ''}\n{body or ''}"
-    return "scope:device" if _ENV_SCOPE_RE.search(text) else "scope:global"
+
+def infer_scope(title, body, category=None):
+    """适用范围推断：命中强设备特征 → scope:device，否则 scope:global。
+
+    v2.4 收窄：先剔除各机共享的 AgentMemory 路径；user/projects 分类仅在命中强硬件/主机特征时
+    才标 scope:device，避免项目交付总结仅因提到一个盘符就被隐藏出他机 PRELOAD。
+    """
+    text = _SHARED_PATH_RE.sub("", f"{title or ''}\n{body or ''}")
+    if _ENV_SCOPE_STRONG_RE.search(text):
+        return "scope:device"
+    if category in ("user", "projects"):
+        return "scope:global"
+    has_drive = bool(_ENV_DRIVE_RE.search(text))
+    has_local = bool(_ENV_LOCAL_WORD_RE.search(text))
+    if has_drive and has_local:
+        return "scope:device"
+    return "scope:global"
 
 def _git_root(start=None, max_up=12):
-    """向上找 .git（目录或文件）返回仓库根；没有则 None。仅 stat 调用，µs 级。"""
+    """向上找 .git（目录或文件）返回仓库根；排除记忆库自身（ROOT/BANK_DIR），没有则 None。仅 stat 调用，µs 级。"""
     d = os.path.abspath(start or os.getcwd())
+    excluded = {os.path.normcase(os.path.abspath(ROOT)), os.path.normcase(os.path.abspath(BANK_DIR))}
     for _ in range(max_up):
         if os.path.exists(os.path.join(d, ".git")):
+            if os.path.normcase(d) in excluded:
+                return None
             return d
         parent = os.path.dirname(d)
         if parent == d:
@@ -654,10 +735,10 @@ def _context_tags(cwd=None):
     tags.append(f"device:{get_device_name()}")
     return tags
 
-def _merge_context_tags(tags):
+def _merge_context_tags(tags, cwd=None):
     """溯源标签并入 tags：去重、用户标签在前、溯源置尾。"""
     out = [t for t in (tags or []) if t and t.strip()]
-    for ct in _context_tags():
+    for ct in _context_tags(cwd=cwd):
         if ct not in out:
             out.append(ct)
     return out
@@ -741,6 +822,7 @@ def _daemon_write(meta, body):
         "source": meta.get("source", ""),
         "secret": bool(meta.get("secret")),
         "stage": meta.get("stage", INBOX_SUB),
+        "applies_to": meta.get("applies_to", ""),
     }
     try:
         res = daemon_call(payload)
@@ -812,10 +894,10 @@ def cmd_add(args):
                     mtype = r
             except (EOFError, KeyboardInterrupt):
                 pass
-    category = args.category or infer_category(title, body)
+    category = normalize_category(args.category or infer_category(title, body))
     tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else infer_tags(title, body)
     tags = _merge_context_tags(tags)  # v2.1 溯源标签（project/agent）+ v2.2 device
-    scope = getattr(args, "scope", None) or infer_scope(title, body)  # v2.2 适用范围
+    scope = getattr(args, "scope", None) or infer_scope(title, body, category)  # v2.2 适用范围
     if scope not in tags:
         tags.append(scope)
 
@@ -886,6 +968,73 @@ def cmd_add(args):
         print(("✓ " + msg) if ok else ("⚠️ " + msg))
     return 0
 
+def capture_entry(body, title="", category=None, mtype=None, tags=None, confidence="medium",
+                  source=None, secret=False, stage=INBOX_SUB, scope=None, applies_to="",
+                  supersedes=None, cwd=None):
+    """统一编程写入入口（供 daemon.py / MCP / 扩展复用，避免与 CLI 语义漂移）。
+
+    完整保留：类型/分类/标签推断、溯源标签（project/agent/device）、scope 推断、
+    写前安全拦截、正文指纹查重、本地冲突记录、applies_to、stage、supersedes 更正流。
+    返回 dict；触发 Block 安全拦截或正文为空时抛 SystemExit。
+    """
+    body = (body or "").strip()
+    title = (title or "").strip()
+    if not body and not title:
+        raise SystemExit("正文为空")
+    if not title:
+        first = next((l.strip() for l in body.split("\n") if l.strip()), "")
+        title = first[:30] or "capture"
+    category = normalize_category(category or infer_category(title, body))
+    if not mtype:
+        mtype, _ = infer_type(title, body, category)
+    if isinstance(tags, str):
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+    elif isinstance(tags, (list, tuple)):
+        tag_list = [str(t).strip() for t in tags if str(t).strip()]
+    else:
+        tag_list = []
+    if not tag_list:
+        tag_list = infer_tags(title, body)
+    tag_list = _merge_context_tags(tag_list, cwd=cwd)
+    if not any(t.startswith("scope:") for t in tag_list):
+        sc = scope or infer_scope(title, body, category)
+        if sc not in tag_list:
+            tag_list.append(sc)
+
+    ok, mark_msg = pre_write_security_check(title, body)
+    if not ok:
+        raise SystemExit(f"capture 已拦截：{mark_msg}")
+    is_secret = bool(secret) or bool(mark_msg)
+
+    meta = _build_meta(title, tag_list, category, confidence or "medium", source,
+                       is_secret, mtype, False, applies_to or "")
+    meta["stage"] = "curated" if stage == "curated" else INBOX_SUB
+
+    conn = get_conn(); init_schema(conn)
+    body_dups = find_body_dup(body, conn)
+    conflicts = find_local_conflicts(title, body, conn)
+    conn.close()
+    if conflicts:
+        meta["conflicts"] = [c["path"] for c in conflicts]
+
+    rel = _write_entry(meta, body)
+    sup_res = None
+    if supersedes:
+        sup_ok, sup_msg = _apply_supersedes(supersedes, rel)
+        sup_res = {"ok": sup_ok, "msg": sup_msg}
+    return {
+        "path": rel,
+        "type": meta["type"],
+        "category": meta["category"],
+        "tags": tag_list,
+        "secret": is_secret,
+        "stage": meta["stage"],
+        "conflicts": [c["path"] for c in conflicts],
+        "body_dups": [d["path"] for d in body_dups],
+        "supersedes": sup_res,
+    }
+
+
 def cmd_capture(args):
     """capture — 自动捕获（Q2）。--auto 永不交互；从参数/环境推断全部字段。"""
     body = (args.body or args.text or "").strip()
@@ -896,10 +1045,10 @@ def cmd_capture(args):
     mtype, _ = infer_type(title, body, args.category)
     if args.type:
         mtype = args.type
-    category = args.category or infer_category(title, body)
-    tags = args.tags.split(",") if args.tags else infer_tags(title, body)
+    category = normalize_category(args.category or infer_category(title, body))
+    tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else infer_tags(title, body)
     tags = _merge_context_tags(tags)  # v2.1 溯源标签（project/agent）+ v2.2 device
-    scope = getattr(args, "scope", None) or infer_scope(title, body)  # v2.2 适用范围
+    scope = getattr(args, "scope", None) or infer_scope(title, body, category)  # v2.2 适用范围
     if scope not in tags:
         tags.append(scope)
 

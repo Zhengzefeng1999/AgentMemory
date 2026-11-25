@@ -28,6 +28,8 @@ AGENT_SKILL_DIRS = {
     "codebuddy": [os.path.expandvars(r"%USERPROFILE%\.codebuddy\skills"), os.path.expanduser("~/.codebuddy/skills")],
     # DeepSeek Harness: agentsHome 默认 %USERPROFILE%\.agents（技能目录 <agentsHome>\skills）
     "dsh": [os.path.expandvars(r"%USERPROFILE%\.agents\skills"), os.path.expanduser("~/.agents/skills")],
+    # Antigravity 全局定制目录
+    "antigravity": [os.path.expandvars(r"%USERPROFILE%\.gemini\config\skills"), os.path.expanduser("~/.gemini/config/skills")],
 }
 
 REPORT = {"ok": [], "warn": [], "fail": []}
@@ -98,16 +100,23 @@ def install_hook(target):
     src = os.path.join(MEMORY_ROOT, "hooks", "pre-commit")
     if not os.path.exists(src):
         src = os.path.join(ROOT, "hooks", "pre-commit")
-    hook_dir = os.path.join(target, ".git", "hooks")
     if not os.path.exists(src):
         return "跳过（无钩子模板）"
-    os.makedirs(hook_dir, exist_ok=True)
-    shutil.copy2(src, os.path.join(hook_dir, "pre-commit"))
-    try:
-        os.chmod(os.path.join(hook_dir, "pre-commit"), 0o755)
-    except Exception:
-        pass
-    return "pre-commit 已装"
+    installed = []
+    # 同时安装到外层仓库与 bank/ 独立 git 仓库（sync_memory 实际提交的是 bank/）
+    for label, repo in (("root", target), ("bank", os.path.join(target, "bank"))):
+        if not os.path.exists(os.path.join(repo, ".git")):
+            continue
+        hook_dir = os.path.join(repo, ".git", "hooks")
+        os.makedirs(hook_dir, exist_ok=True)
+        dst = os.path.join(hook_dir, "pre-commit")
+        shutil.copy2(src, dst)
+        try:
+            os.chmod(dst, 0o755)
+        except Exception:
+            pass
+        installed.append(label)
+    return f"pre-commit 已装（{'+'.join(installed)}）" if installed else "跳过（未检测到 .git）"
 
 
 def build_index(target):
@@ -178,7 +187,7 @@ def main():
         pass
     p = argparse.ArgumentParser(prog="install", description="AgentMemory 自动安装器")
     p.add_argument("--target", default="", help="安装目标目录（默认：解压目录本身）")
-    p.add_argument("--agent", choices=["pi", "claude", "codebuddy", "dsh", "none", ""], default="", help="agent 类型（默认自动探测）")
+    p.add_argument("--agent", choices=["pi", "claude", "codebuddy", "dsh", "antigravity", "none", ""], default="", help="agent 类型（默认自动探测）")
     p.add_argument("--check", action="store_true", help="仅环境检查")
     p.add_argument("--json", action="store_true", help="输出 JSON 报告")
     args = p.parse_args()

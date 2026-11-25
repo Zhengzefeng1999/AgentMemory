@@ -97,15 +97,22 @@ with tempfile.TemporaryDirectory() as td:
     tags3 = mt._context_tags(plain)
     check("溯源: max_up 之外不越界", isinstance(tags3, list))
 
-# 1d. agent 标签：PI_ 环境变量
-old_env = os.environ.get("PI_V3TEST_MARKER")
-os.environ["PI_V3TEST_MARKER"] = "1"
-tags4 = mt._context_tags()
-if old_env is None:
-    del os.environ["PI_V3TEST_MARKER"]
-else:
-    os.environ["PI_V3TEST_MARKER"] = old_env
+# 1d. agent 标签：PI_ / ANTIGRAVITY_ 环境变量隔离验证
+saved_agent_env = {}
+for k in list(os.environ):
+    if k in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_LS_ADDRESS", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX") or k.startswith(("CODEBUDDY_", "CODEX_", "PI_")):
+        saved_agent_env[k] = os.environ.pop(k)
+try:
+    os.environ["PI_V3TEST_MARKER"] = "1"
+    tags4 = mt._context_tags()
+    os.environ.pop("PI_V3TEST_MARKER", None)
+    os.environ["ANTIGRAVITY_AGENT"] = "1"
+    tags_ag = mt._context_tags()
+    os.environ.pop("ANTIGRAVITY_AGENT", None)
+finally:
+    os.environ.update(saved_agent_env)
 check("溯源: PI_ 环境变量→agent:pi", "agent:pi" in tags4, str(tags4))
+check("溯源: ANTIGRAVITY_AGENT→agent:antigravity", "agent:antigravity" in tags_ag, str(tags_ag))
 
 # 1e. 合并去重：用户标签在前，溯源置尾，不重复
 merged = mt._merge_context_tags(["水文", "project:假项目甲"])

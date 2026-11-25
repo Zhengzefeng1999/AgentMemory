@@ -59,7 +59,15 @@ def run_git(args, check=True, capture=True):
 
 
 def device_name():
-    """生成设备标识: 主机名, 用于提交信息区分。"""
+    """生成设备标识: 优先读取 config.json 的 device.name（避免 Windows 默认 Administrator），缺省退回主机名。"""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import memory_tool as mt
+        name = mt.get_device_name()
+        if name and name != "unknown":
+            return name
+    except Exception:
+        pass
     return socket.gethostname() or "device"
 
 

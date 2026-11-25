@@ -53,6 +53,7 @@ MAX_EVIDENCE_USER = 20
 MAX_EVIDENCE_USEFUL = 20
 MAX_EVIDENCE_RECENT = 12
 EVIDENCE_BODY_CHARS = 700
+SUMMARY_HITS_MIN = int(os.environ.get("AGENTMEMORY_SUMMARY_HITS_MIN", "2"))
 
 
 def _hits(meta):
@@ -90,7 +91,8 @@ def collect_evidence():
                      "days_old": days_old, "hits": _hits(meta)})
 
     def brief(r):
-        body = " ".join(l.strip() for l in r["body"].split("\n") if l.strip())
+        # 保留换行符，避免 _fallback_summary 按行取句时整篇压成一行被硬截断
+        body = "\n".join(l.strip() for l in r["body"].split("\n") if l.strip())
         return {
             "path": r["rel"],
             "title": str(r["meta"].get("title", ""))[:120],
@@ -104,7 +106,7 @@ def collect_evidence():
 
     prof = [r for r in rows if r["meta"].get("category") == "user"]
     prof.sort(key=lambda r: (r["meta"].get("type") != "preference", -r["hits"], r["days_old"]))
-    useful = [r for r in rows if r["hits"] >= 3]
+    useful = [r for r in rows if r["hits"] >= SUMMARY_HITS_MIN]
     useful.sort(key=lambda r: (-r["hits"], r["days_old"]))
     recent = [r for r in rows if r["days_old"] <= 14]
     recent.sort(key=lambda r: r["days_old"])
@@ -210,20 +212,41 @@ def _fallback_summary(evidence, counts):
     取互不相同的证据：早期版本把 user 类同时塞进 General Tips，导致前两节和 Tips 逐字重复。
     """
     prof = [e for e in evidence if e["category"] == "user"]
-    # 避坑/做法只从非 user 分类取；user 条正文是档案叙述，重复灌进 Tips 毫无信息量
-    useful = [e for e in evidence if e["category"] != "user" and e["hits"] >= 5][:8]
+    # 避坑/做法只从非 user 分类取；优先高频（>=SUMMARY_HITS_MIN），不足时用近期高置信教训/模式兜底
+    useful = [e for e in evidence if e["category"] != "user" and e["hits"] >= SUMMARY_HITS_MIN]
+    if len(useful) < 4:
+        seen_u = {e["path"] for e in useful}
+        extra_tips = [
+            e for e in evidence
+            if e["path"] not in seen_u
+            and e["category"] in ("failures", "corrections", "patterns")
+            and e.get("confidence") in ("high", "medium")
+        ]
+        useful = (useful + extra_tips)[:8]
+    else:
+        useful = useful[:8]
+
+    def clip_sentence(text, limit=120):
+        if len(text) <= limit:
+            return text
+        cut = text[:limit]
+        for sep in ("。", "；", "！", ". ", "; "):
+            idx = cut.rfind(sep)
+            if idx >= limit // 2:
+                return cut[:idx + len(sep.strip())]
+        return cut.rstrip("，,、 ") + "…"
 
     def one_line(e):
-        """取正文里第一条有信息量的非标题行（正文首行常与标题重复，跳过）。"""
+        """取正文里第一条有信息量的非标题行（正文首行常与标题重复，跳过；尽量按句界截断）。"""
         title = e["title"]
         for line in e["body"].split("\n"):
-            line = line.strip().lstrip("-*").strip()
+            line = line.strip().lstrip("-*•").strip()
             if len(line) < 8 or line.startswith("#"):
                 continue
             if line[:12] == title[:12]:
                 continue
-            return line[:120]
-        return title[:120]
+            return clip_sentence(line, 120)
+        return clip_sentence(title, 120)
 
     out = [SCHEMA_VERSION, SECTION_PROFILE]
     user_facts = [e for e in prof if e["type"] != "preference"][:4]
