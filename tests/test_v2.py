@@ -87,6 +87,9 @@ cold = find_cold(entries)
 check("双信号: 120天未更新未读取→冷", any(e["entry"]["rel"] == rel for e in cold), rel)
 # 构造读取过的冷条目 → 不冷
 rel2 = write_tmp_entry({"updated_at": old, "last_accessed": datetime.date.today().isoformat(), "hits": 5}, "被读取的旧条目")
+from memory_tool import record_opened, rebuild_index
+rebuild_index(verbose=False)
+record_opened(rel2)
 cold2 = find_cold(collect_entries())
 check("双信号: 有读取记录→不冷", not any(e["entry"]["rel"] == rel2 for e in cold2), rel2)
 

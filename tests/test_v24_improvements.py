@@ -321,7 +321,7 @@ def test_consolidate_and_summary():
         mt.rebuild_index(verbose=False)
         # 给 hot-inbox 写入 hits=3
         conn = mt.get_conn()
-        conn.execute("UPDATE entries SET hits=3, last_accessed=? WHERE path=?",
+        conn.execute("UPDATE entries SET hits=3, opened=3, last_opened=? WHERE path=?",
                      (f"{today} 12:00:00", "inbox/20261120-000000-hot-inbox.md"))
         conn.commit(); conn.close()
 

@@ -1,6 +1,6 @@
 # README_AI.md — AI Agent 部署引导
 
-> **如果你是 AI Agent（Claude Code / pi / CodeBuddy / Cursor 等），本文件是你部署 AgentMemory 记忆系统的唯一入口。请严格按流程执行。**
+> **如果你是 AI Agent（Claude Code / pi / CodeBuddy / Codex / DSH / Antigravity 等），本文件是你部署 AgentMemory 记忆系统的唯一入口。请严格按流程执行。**
 > 本包是**架构模板**，不含任何人的个人记忆——部署者后续会往 `bank/` 里沉淀自己的记忆。
 
 ---
@@ -16,7 +16,7 @@
 ```bash
 python scripts/install.py --check
 ```
-或手动确认：Python ≥ 3.8（`python --version`）。无需任何第三方库。
+或手动确认：Git 及 Python ≥ 3.8（`python --version`）。无需任何第三方库。
 
 ### 第 2 步：安装
 
@@ -24,23 +24,23 @@ python scripts/install.py --check
 # 就地安装（推荐：解压在哪就装在哪）
 python scripts/install.py
 
-# 或安装到指定目录（自动迁移文件）
+# 或安装到指定目录（复制发布清单中的文件）
 python scripts/install.py --target D:/AgentMemory
 
 # 指定 agent 类型（默认自动探测）
-python scripts/install.py --agent pi        # pi / claude / codebuddy / none
+python scripts/install.py --agent pi        # pi / claude / codebuddy / codex / dsh / antigravity / none
 ```
 
-安装器会自动完成：git init（+初次提交）→ pre-commit 密钥钩子 → SQLite 索引 → 自测（28 项）→ 注册 `memory-bank` SKILL 到 agent 的 skills 目录。
+安装器会创建 bank/ 和本机 config.json，初始化 Git 并安装 pre-commit 钩子，构建索引，在临时副本中自测，最后注册 memory-bank 技能。重复运行会保留本机配置。Git 首次提交由部署者执行。
 
 ### 第 3 步：验证（必须全部通过）
 
 ```bash
 python scripts/memory_tool.py health
-# 期望：条目总数 ≥ 5（示例条目），活跃条目 ≥ 5，无 FAIL
+# 源码安装可以从空库开始
 
-python tests/test_memory_tool.py
-# 期望：结果 = 6 通过 / 0 失败
+python scripts/run_tests.py test_memory_tool.py
+# 期望：脚本退出码为 0
 ```
 
 ### 第 4 步：询问用户是否配置 LLM key（可选）
@@ -57,7 +57,7 @@ cp .env.example .env
 ```
 ✅ AgentMemory 记忆系统已部署
 - 位置: <安装目录>
-- 状态: 自测 48/48 通过，索引正常
+- 状态: 填写本次自测和 health 的实际结果
 - 使用: python scripts/memory_tool.py add/search/get/consolidate ...
 - SKILL: 已注册 memory-bank（下次会话生效）
 - 三条底线: 失败驱动检索 / 摘要导航 / 冲突优先
@@ -79,7 +79,7 @@ cp .env.example .env
 | 症状 | 处理 |
 |------|------|
 | `python scripts/install.py` 报 Python 版本 | 需要 Python ≥ 3.8，安装后重试 |
-| health 显示 0 条 | 跑 `python scripts/build_index.py` 重建索引 |
+| health 显示 0 条 | 新库允许为零。已有条目时用 `python scripts/build_index.py` 重建索引 |
 | 自测有 FAIL | 检查 `tests/` 输出，多数是编码/路径问题，反馈给分发者 |
 | SKILL 未注册 | 手动把 `SKILL.md.template` 复制为 `<agent-skills>/memory-bank/SKILL.md`，并把 `<MEMORY_ROOT>` 替换为实际路径 |
 | consolidate llm 报 key 失败 | 检查 `.env` 的 `DEEPSEEK_API_KEY`；没有 key 就用 `--mode auto` |

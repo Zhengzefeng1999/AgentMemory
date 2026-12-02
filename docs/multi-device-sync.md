@@ -79,6 +79,8 @@ git pull origin main
 > 注意：**不要**整目录覆盖式复制 `bank/` 到其他设备（那才是"覆盖"的根源）。
 > 用 git clone / pull 才能保留历史并安全合并。
 
+成功的同步会从本机 Markdown 对账 SQLite 索引并刷新已有的预热文件。只有对账成功才返回成功。Git 已完成而索引刷新失败时，修复报错的文件或磁盘权限，再执行一次 `python scripts/sync_memory.py pull` 即可重试。
+
 ## 四、日常使用铁律（防出错）
 
 1. **永远先 pull，再写，再 push** —— 顺序不可颠倒

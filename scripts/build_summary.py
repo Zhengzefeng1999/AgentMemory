@@ -23,6 +23,9 @@ AgentMemory build_summary — 常驻蒸馏摘要（PRELOAD_SUMMARY.md）生成�
 """
 import argparse
 import datetime
+import hashlib
+import tempfile
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -35,7 +38,7 @@ sys.path.insert(0, SCRIPTS)
 
 from memory_tool import (  # noqa: E402
     _utf8, all_entry_files, apply_usage_signals, entry_rel_path, is_inbox, load_config,
-    parse_frontmatter, usage_signals, _is_foreign_device,
+    read_entry_snapshot, usage_signals, _is_foreign_device, entry_identity, get_device_name,
 )
 
 SUMMARY_PATH = os.path.join(ROOT, "PRELOAD_SUMMARY.md")
@@ -63,25 +66,25 @@ def _hits(meta):
         return 0
 
 
-def collect_evidence():
+def collect_evidence(with_manifest=False):
     """收集摘要原料：user 档案/偏好 + 高频条目 + 近期条目。secret / 他机条目一律排除。"""
     today = datetime.date.today()
     signals = usage_signals(refresh=True)
     rows = []
+    sources = []
+    device = get_device_name()
     for fp in all_entry_files():
-        try:
-            with open(fp, encoding="utf-8") as f:
-                meta, body = parse_frontmatter(f.read())
-        except OSError:
-            continue
-        if meta.get("status") != "active" or meta.get("secret"):
-            continue
         rel = entry_rel_path(fp)
+        snapshot = read_entry_snapshot(rel)
+        if not snapshot or is_inbox(rel):
+            continue
+        meta, body, text = snapshot
+        tags = meta.get("tags", []) or []
+        if meta.get("status") != "active" or meta.get("secret") or _is_foreign_device(",".join(tags)):
+            continue
+        sources.append({"entry_id": entry_identity(meta, rel), "path_hash": digest(rel),
+                        "sha256": digest(text), "scope": [t for t in tags if t.startswith(("scope:", "device:"))]})
         apply_usage_signals(meta, rel, signals)
-        if is_inbox(rel):
-            continue   # 收件箱条目是未消化的原始捕获，不进常驻注入（仍可 search）
-        if _is_foreign_device(",".join(meta.get("tags", []) or [])):
-            continue   # 他机环境经验不进常驻摘要（与 PRELOAD 同一条防线）
         u = str(meta.get("updated_at", ""))[:10]
         try:
             days_old = (today - datetime.date.fromisoformat(u)).days if u else 9999
@@ -126,6 +129,8 @@ def collect_evidence():
                 break
     counts = {"entries": len(rows), "active": len(rows),
               "profile": len(prof), "useful": len(useful)}
+    if with_manifest:
+        return picked, counts, {"version": 1, "device": device, "sources": sources}
     return picked, counts
 
 
@@ -276,14 +281,15 @@ PATH_RE = re.compile(
 )
 
 
-def _resolve_pointers(text):
+def _resolve_pointers(text, known=None):
     """把摘要里的半截路径补全成真实文件名。
 
     LLM 常把长中文文件名截断成 `user/20261024-175802-125`。这类指针后续 grep 直接失效，
     所以按前缀在 bank/ 里做唯一匹配并补全；匹配不唯一或不存在的保持原样
     （宁可留一个可疑指针，也不要猜错路径）。
     """
-    known = [entry_rel_path(fp) for fp in all_entry_files()]
+    if known is None:
+        known = [item["path"] for item in collect_evidence()[0]]
     known_set = set(known)
 
     def fix(m):
@@ -299,7 +305,7 @@ def _resolve_pointers(text):
     return PATH_RE.sub(fix, text)
 
 
-def _normalize(text):
+def _normalize(text, known=None):
     """校验并规范化 LLM 输出：必须首行 v1，四小节齐全，超预算截断。"""
     if not text:
         return None
@@ -318,7 +324,7 @@ def _normalize(text):
         if sec not in body:
             print(f"  ⚠️ 摘要缺少小节 {sec}，丢弃重写")
             return None
-    out = _resolve_pointers(SCHEMA_VERSION + "\n" + body.lstrip("\n"))
+    out = _resolve_pointers(SCHEMA_VERSION + "\n" + body.lstrip("\n"), known)
     # 超预算：从 What's in Memory 尾部按行删，保留前面三段结论
     if len(out.encode("utf-8")) > SUMMARY_BUDGET:
         lines = out.split("\n")
@@ -333,77 +339,126 @@ def _normalize(text):
     return out.rstrip() + "\n"
 
 
-def _existing_summary_ok():
-    """现有摘要是否有效（存在 + 首行 v1）。"""
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def atomic_write(path, text):
+    directory = os.path.dirname(os.path.abspath(path))
+    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                       delete=False, dir=directory)
     try:
-        with open(SUMMARY_PATH, encoding="utf-8") as f:
-            return f.readline().strip() == SCHEMA_VERSION
-    except OSError:
+        with temp:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
+
+
+@contextmanager
+def publication_lock(path):
+    """Serialize local publishers. Never hold the lock during an external model call."""
+    with open(str(path) + ".lock", "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _existing_summary_ok(manifest=None, path=None):
+    path = path or SUMMARY_PATH
+    try:
+        with open(path + ".manifest.json", encoding="utf-8") as f:
+            stored = json.load(f)
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        expected = manifest if manifest is not None else collect_evidence(with_manifest=True)[2]
+        return (text.split("\n", 1)[0] == SCHEMA_VERSION
+                and stored == {"summary_sha256": digest(text), "evidence": expected})
+    except (OSError, ValueError, UnicodeError):
         return False
 
 
-# 兜底刷新周期：即使没有新条目，超过这么多天也重算一次——
-# hits/last_accessed 会漂移，影响「常用」证据的选取，但那种漂移不值得天天重算。
 STALE_MAX_DAYS = int(os.environ.get("AGENTMEMORY_SUMMARY_MAX_AGE_DAYS", "14"))
 
 
 def is_stale():
-    """摘要是否需要重建——用于定时任务跳过无变化的空跑。
-
-    判定：① 有任一条目文件比摘要新；② 摘要本身超过 STALE_MAX_DAYS 天。
-
-    **不把 INDEX.db 纳入判定**：每次 search/get 都会 UPDATE hits，INDEX.db 的 mtime
-    天天在变；拿它当信号等于每天必重建，而 LLM 每次措辞都不同 →
-    注入文本天天变 → provider 前缀缓存天天失效，纯亏。
-    """
-    try:
-        summ_mtime = os.path.getmtime(SUMMARY_PATH)
-    except OSError:
+    if not _existing_summary_ok():
         return True
-    if (datetime.datetime.now().timestamp() - summ_mtime) > STALE_MAX_DAYS * 86400:
-        return True
-    for fp in all_entry_files():
-        try:
-            if os.path.getmtime(fp) > summ_mtime:
-                return True
-        except OSError:
-            continue
-    return False
+    return datetime.datetime.now().timestamp() - os.path.getmtime(SUMMARY_PATH) > STALE_MAX_DAYS * 86400
 
 
-def build_summary(verbose=True, offline=False):
-    """返回摘要正文；返回 None 表示「不写文件」（调用方应保留旧文件）。"""
-    evidence, counts = collect_evidence()
-    if not evidence:
-        print("  ⚠️ 没有可用证据条目，跳过摘要")
-        return None
-    text = None
-    if not offline:
-        raw = _call_llm(_prompt(evidence, counts))
-        text = _normalize(raw)
-        if text is None:
-            # LLM 失败时不能盲目降级：规则版质量明显低于 LLM 版，覆盖掉等于退化。
-            # 已有有效摘要 → 保留旧文件（定时任务最常见的场景：断网/额度用尽）。
-            if _existing_summary_ok():
-                print("  ⚠️ LLM 不可用，保留现有摘要不覆盖（要强制出规则版加 --offline）")
-                return None
-            print("  → 无现有摘要，降级为规则摘要")
-    if text is None:
-        text = _normalize(_fallback_summary(evidence, counts))
-    if text is None:
-        print("  ❌ 摘要不合法，放弃写入（保留旧文件）")
-        return None
-    if verbose:
-        print(f"  摘要: {len(text.encode('utf-8'))} B / 预算 {SUMMARY_BUDGET} B"
-              f"（证据 {len(evidence)} 条）")
-    return text
+class SummaryDraft(str):
+    """A rendered summary bound to the exact bank snapshot used to produce it."""
+
+    def __new__(cls, text, manifest):
+        draft = super().__new__(cls, text)
+        draft.manifest = manifest
+        return draft
 
 
-def write_summary(text):
-    # newline="\n"：避免 Windows 把 \n 翻成 \r\n 撑爆字节预算
-    with open(SUMMARY_PATH, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    return SUMMARY_PATH
+def _offline_draft(evidence, counts, manifest):
+    text = _normalize(_fallback_summary(evidence, counts), [item["path"] for item in evidence])
+    if not text:
+        raise ValueError("无法生成有效的规则摘要")
+    return SummaryDraft(text, manifest)
+
+
+def build_summary(verbose=True, offline=False, path=None):
+    evidence, counts, manifest = collect_evidence(with_manifest=True)
+    if evidence and not offline:
+        text = _normalize(_call_llm(_prompt(evidence, counts)), [e["path"] for e in evidence])
+        # Recheck after a slow model response, including --print callers.
+        fresh = collect_evidence(with_manifest=True)
+        if fresh[2] != manifest:
+            return _offline_draft(*fresh)
+        if text:
+            return SummaryDraft(text, manifest)
+        if _existing_summary_ok(manifest, path):
+            return None
+    return _offline_draft(evidence, counts, manifest)
+
+
+def _publish(draft, path):
+    # A crash between the two replaces leaves a mismatched pair. The loader rebuilds it.
+    atomic_write(path, draft)
+    atomic_write(path + ".manifest.json", json.dumps({
+        "summary_sha256": digest(draft), "evidence": draft.manifest},
+        ensure_ascii=False, separators=(",", ":")))
+
+
+def write_summary(text, path=None):
+    path = path or SUMMARY_PATH
+    with publication_lock(path):
+        fresh = collect_evidence(with_manifest=True)
+        if not isinstance(text, SummaryDraft) or text.manifest != fresh[2]:
+            text = _offline_draft(*fresh)
+        _publish(text, path)
+    return path
+
+
+def ensure_current_summary(path=None):
+    """Before injection, replace missing, unverified or revoked summaries without network."""
+    path = path or SUMMARY_PATH
+    with publication_lock(path):
+        fresh = collect_evidence(with_manifest=True)
+        if not _existing_summary_ok(fresh[2], path):
+            _publish(_offline_draft(*fresh), path)
+    return path
 
 
 def main():
@@ -420,8 +475,12 @@ def main():
             print("摘要已是最新（无更新的条目），跳过")
         return 0
     text = build_summary(offline=args.offline, verbose=not args.quiet)
-    if not text:
-        return 1
+    if text is None:
+        if args.do_print:
+            ensure_current_summary()
+            with open(SUMMARY_PATH, encoding="utf-8") as f:
+                print(f.read(), end="")
+        return 0
     if args.do_print:
         print(text)
     else:

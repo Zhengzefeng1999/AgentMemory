@@ -115,12 +115,13 @@ def main():
           i_both is not None and (i_one is None or i_both < i_one),
           f"双词@{i_both} 单词@{i_one}")
 
-    # ⑤ 检索命中计访问次数
-    before = {it["path"]: it["hits"] for it in search("断面 排频")}
-    after = {it["path"]: it["hits"] for it in search("断面 排频")}
-    common = [p for p in before if p in after]
-    check("检索命中会累加 hits", any(after[p] > before[p] for p in common),
-          f"{[(p.split('/')[-1][:16], before[p], after[p]) for p in common[:2]]}")
+    # A search impression must never count as a successful full-text open.
+    before = {it["path"]: it for it in search("断面 排频")}
+    after = {it["path"]: it for it in search("断面 排频")}
+    common = before.keys() & after.keys()
+    check("检索只累加 shown", bool(common) and all(
+        after[p]["shown"] == before[p]["shown"] + 1 and
+        after[p]["opened"] == before[p]["opened"] for p in common))
 
     # ⑥ 分页与无命中
     check("limit 生效", len(search("断面", limit=1)) <= 1)

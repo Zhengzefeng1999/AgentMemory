@@ -27,7 +27,6 @@ bank/CONFLICTS.md
 bank/candidates/
 PRELOAD.md
 config.json
-config.example.json
 launch-feishu.cjs
 # daemon 运行日志
 daemon.out.log
@@ -40,5 +39,9 @@ daemon*.log
 sync.log
 # 蒸馏摘要（派生物，可随时重建；含个人画像，不入公开库）
 PRELOAD_SUMMARY.md
+PRELOAD_SUMMARY.md.manifest.json
 # 摘要刷新日志（refresh-summary.bat 生成，不入库）
 summary.log
+# Installed skill contains the local absolute path
+/integrations/codex/memory-bank/
+/PRELOAD*.lock

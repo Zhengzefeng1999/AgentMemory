@@ -1,0 +1,14 @@
+{
+  "device": {"name": ""},
+  "consolidate": {
+    "stale_updated_days": 90,
+    "stale_read_days": 60,
+    "pattern_threshold": 3,
+    "llm_window_days": 7,
+    "llm": {
+      "env_key": "DEEPSEEK_API_KEY",
+      "base_url": "https://api.deepseek.com/v1",
+      "model": "deepseek-chat"
+    }
+  }
+}

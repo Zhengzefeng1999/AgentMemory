@@ -31,13 +31,20 @@ v2.1 变更:
 """
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import socket
 import sys
 import urllib.request
+import tempfile
+import uuid
+from contextlib import closing
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(ROOT, "config.json")
@@ -171,25 +178,22 @@ def all_entry_files(include_invalid=False):
 def entry_rel_path(fp):
     return os.path.relpath(fp, BANK_DIR).replace("\\", "/")
 
-# ---- 使用信号（hits / last_accessed）----
-# ADR-0003 的双信号（更新 + 读取）真实数据只存在索引里：search/get 命中时只 UPDATE
-# entries，从不回写 frontmatter（否则 600+ 文件反复改动、git 天天冲突）。因此任何
-# 「按使用频率排序 / 衰减」的消费者都必须从这里取；直接 parse_frontmatter 拿到的是恒为 0
-# 的死值（2026-11-13 实测：索引 417 条 hits>0，markdown 748 条 hits=0，导致 PRELOAD
-# 的「常用层」永远为空、consolidate.find_cold 永远返回 0 条 —— ADR-0003 从未生效过）。
+# Local read feedback. Ranking/preload/decay consume verified full-text opens;
+# legacy hits/last_accessed remain available in the database for audit and backup.
 _USAGE_SIGNALS = None
 
 
 def usage_signals(refresh=False):
-    """从 INDEX.db 读 {rel_path: (hits, last_accessed)}。读不到时降级为空表并告警。"""
+    """从 INDEX.db 读 {rel_path: (opened, last_opened)}。"""
     global _USAGE_SIGNALS
     if _USAGE_SIGNALS is not None and not refresh:
         return _USAGE_SIGNALS
     out = {}
     try:
         conn = get_conn()
+        init_schema(conn)
         for rel, hits, la in conn.execute(
-                "SELECT path, COALESCE(hits, 0), COALESCE(last_accessed, '') FROM entries"):
+                "SELECT path, opened, last_opened FROM entries"):
             if rel:
                 out[str(rel).replace("\\", "/")] = (int(hits or 0), str(la or ""))
         conn.close()
@@ -200,14 +204,9 @@ def usage_signals(refresh=False):
 
 
 def apply_usage_signals(meta, rel, signals=None):
-    """把索引里的真实 hits/last_accessed 覆盖进 frontmatter meta（原地修改并返回）。"""
+    """将本机的打开次数和时间投影到仅供排序与整理的元数据副本。"""
     sig = usage_signals() if signals is None else signals
-    hit = sig.get(rel)
-    if hit is None:
-        return meta
-    meta["hits"], la = hit
-    if la:
-        meta["last_accessed"] = la
+    meta["hits"], meta["last_accessed"] = sig.get(rel, (0, ""))
     return meta
 
 class _NullCursor:
@@ -323,6 +322,7 @@ def get_conn():
     if _probe_confined():
         raw = sqlite3.connect(f"file:{INDEX_DB}?mode=ro&immutable=1", uri=True)
         return _ReadOnlyConn(raw)
+    os.makedirs(os.path.dirname(INDEX_DB), exist_ok=True)
     conn = sqlite3.connect(INDEX_DB)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")  # WAL 下安全，减少 fsync（ADR-0004 性能）
@@ -337,18 +337,39 @@ def init_schema(conn):
         pinned INTEGER DEFAULT 0, last_accessed TEXT DEFAULT '', superseded_by TEXT DEFAULT '',
         bodyhash TEXT DEFAULT '') """)
     # v2: 兼容旧库补列
-    for col, ddl in [
-        ("type", "TEXT DEFAULT 'belief'"),
-        ("pinned", "INTEGER DEFAULT 0"),
-        ("last_accessed", "TEXT DEFAULT ''"),
-        ("superseded_by", "TEXT DEFAULT ''"),
-        ("bodyhash", "TEXT DEFAULT ''"),
-        ("applies_to", "TEXT DEFAULT ''"),
-    ]:
-        try:
-            conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {ddl}")
-        except sqlite3.OperationalError:
-            pass  # 列已存在
+    additions = {
+        "type": "TEXT DEFAULT 'belief'", "pinned": "INTEGER DEFAULT 0",
+        "last_accessed": "TEXT DEFAULT ''", "superseded_by": "TEXT DEFAULT ''",
+        "bodyhash": "TEXT DEFAULT ''", "applies_to": "TEXT DEFAULT ''", "entry_id": "TEXT",
+        "shown": "INTEGER NOT NULL DEFAULT 0", "opened": "INTEGER NOT NULL DEFAULT 0",
+        "last_opened": "TEXT NOT NULL DEFAULT ''",
+    }
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+    if isinstance(conn, _ReadOnlyConn):
+        # A restricted client can query an older immutable database before its daemon
+        # migrates it. Connection-local views add defaults without modifying that database.
+        if additions.keys() - columns:
+            conn._conn.create_function("legacy_identity", 1, lambda rel: entry_identity({}, rel))
+            defaults = {k: "''" for k in additions}
+            defaults.update(type="'belief'", opened="0", shown="0", pinned="0", entry_id="legacy_identity(path)")
+            extra = ", ".join(f"{defaults[k]} AS {k}" for k in additions if k not in columns)
+            conn._conn.execute(f"CREATE TEMP VIEW IF NOT EXISTS entries AS SELECT *, {extra} FROM main.entries")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='entry_aliases'").fetchone():
+            conn._conn.execute("CREATE TEMP VIEW IF NOT EXISTS entry_aliases AS "
+                               "SELECT NULL AS ref, NULL AS entry_id WHERE 0")
+        return
+    migrating = bool(additions.keys() - columns)
+    if migrating:
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+        for col, ddl in additions.items():
+            if col not in columns:
+                conn.execute(f"ALTER TABLE entries ADD COLUMN {col} {ddl}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS entries_identity ON entries(entry_id)")
+    conn.execute("CREATE TABLE IF NOT EXISTS entry_aliases(ref TEXT PRIMARY KEY, entry_id TEXT NOT NULL)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS pending_corrections(
+        old_id TEXT PRIMARY KEY, new_id TEXT UNIQUE NOT NULL, old_rel TEXT NOT NULL,
+        new_rel TEXT NOT NULL, meta TEXT NOT NULL, body TEXT NOT NULL)""")
     try:
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(title, body, tokenize='trigram')")
     except sqlite3.OperationalError:
@@ -356,6 +377,59 @@ def init_schema(conn):
             conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(title, body)")
         except sqlite3.OperationalError:
             pass  # FTS5 不可用时退化
+
+    # One-time repair of REPLACE-created FTS orphan rows, without changing usage or rowids.
+    if "entry_id" not in columns:
+        for rowid, rel in conn.execute("SELECT id, path FROM entries WHERE entry_id IS NULL"):
+            conn.execute("UPDATE entries SET entry_id=? WHERE id=?", (entry_identity({}, rel), rowid))
+        if _has_fts(conn):
+            conn.execute("DELETE FROM entries_fts WHERE rowid NOT IN (SELECT id FROM entries)")
+    if migrating:
+        conn.commit()
+    if conn.execute("SELECT 1 FROM pending_corrections LIMIT 1").fetchone():
+        _recover_corrections(conn)
+
+
+def entry_identity(meta, rel):
+    """Legacy files have the same deterministic ID on every device until their first edit."""
+    if meta.get("entry_id"):
+        return str(uuid.UUID(str(meta["entry_id"])))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "agentmemory:legacy:" + rel.replace(chr(92), "/")))
+
+
+def _legacy_uid(rel):
+    return rel.replace("/", "__").replace(".md", "")
+
+
+def _has_fts(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='entries_fts'").fetchone() is not None
+
+
+def _write_markdown(fp, meta, body):
+    meta.setdefault("entry_id", entry_identity(meta, entry_rel_path(fp)))
+    os.makedirs(os.path.dirname(fp), exist_ok=True)
+    _write_atomic(fp, build_frontmatter(meta, body))
+
+
+def _write_atomic(fp, text):
+    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                       dir=os.path.dirname(fp), delete=False)
+    try:
+        with temp:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, fp)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def _remember_alias(conn, ref, eid):
+    conn.execute("INSERT INTO entry_aliases(ref, entry_id) VALUES(?,?) ON CONFLICT(ref) DO NOTHING",
+                 (ref, eid))
+    if conn.execute("SELECT entry_id FROM entry_aliases WHERE ref=?", (ref,)).fetchone()[0] != eid:
+        raise ValueError(f"条目引用冲突: {ref}")
+
 
 _CAT_PATH_PREFIXES = (
     ("lessons/failures/", "failures"),
@@ -385,29 +459,58 @@ def normalize_category(cat, rel=""):
 
 def index_file(conn, fp, meta, body):
     rel = entry_rel_path(fp)
-    uid = rel.replace("/", "__").replace(".md", "")
-    summary = _make_summary(meta, body)
-    tags = ",".join(meta.get("tags", []))
-    secret = 1 if meta.get("secret") else 0
-    category = normalize_category(meta.get("category", ""), rel)
-    cur = conn.execute(
-        "INSERT OR REPLACE INTO entries(uid, path, title, tags, category, confidence, verified_at, hits, status, source, updated_at, summary, secret, type, pinned, last_accessed, superseded_by, bodyhash, applies_to) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (uid, rel, meta.get("title", ""), tags, category,
-         meta.get("confidence", "medium"), meta.get("verified_at", ""),
-         int(meta.get("hits", 0)), meta.get("status", "active"),
-         meta.get("source", ""), meta.get("updated_at", now_str()), summary, secret,
-         meta.get("type", "belief"), 1 if meta.get("pinned") else 0,
-         meta.get("last_accessed", ""), meta.get("superseded_by", ""), _body_hash(body),
-         meta.get("applies_to", "")))
-    rowid = cur.lastrowid
-    try:
+    eid = entry_identity(meta, rel)
+    fields = {
+        "uid": _legacy_uid(rel), "path": rel, "title": meta.get("title", ""),
+        "tags": ",".join(meta.get("tags", [])), "category": normalize_category(meta.get("category"), rel),
+        "confidence": meta.get("confidence", "medium"), "verified_at": meta.get("verified_at", ""),
+        "status": meta.get("status", "active"), "source": meta.get("source", ""),
+        "updated_at": meta.get("updated_at", now_str()), "summary": _make_summary(meta, body),
+        "secret": int(bool(meta.get("secret"))), "type": meta.get("type", "belief"),
+        "pinned": int(bool(meta.get("pinned"))), "superseded_by": meta.get("superseded_by", ""),
+        "bodyhash": _body_hash(body), "applies_to": meta.get("applies_to", ""),
+    }
+    occupant = conn.execute("SELECT entry_id,id FROM entries WHERE path=?", (rel,)).fetchone()
+    if occupant and occupant[0] != eid:
+        if occupant[0] == entry_identity({}, rel):
+            # This device's older index saw a path-only record before receiving its ID.
+            conn.execute("UPDATE entries SET entry_id=? WHERE id=?", (eid, occupant[1]))
+            conn.execute("UPDATE entry_aliases SET entry_id=? WHERE entry_id=?", (eid, occupant[0]))
+        else:
+            # A distinct record now owns the same filename (e.g. a deletion and re-add).
+            conn.execute("DELETE FROM entries WHERE id=?", (occupant[1],))
+            conn.execute("DELETE FROM entry_aliases WHERE entry_id=?", (occupant[0],))
+            if _has_fts(conn):
+                conn.execute("DELETE FROM entries_fts WHERE rowid=?", (occupant[1],))
+    for alias in meta.get("path_aliases") or []:
+        legacy_id = entry_identity({}, alias)
+        if legacy_id != eid and not os.path.isfile(os.path.join(BANK_DIR, alias)):
+            # A pre-upgrade device indexed the old inbox filename but never read the
+            # new identity. The portable alias bridges its local stats onto this UUID.
+            conn.execute("UPDATE entries SET entry_id=? WHERE path=? AND entry_id=?",
+                         (eid, alias, legacy_id))
+    old = conn.execute("SELECT path FROM entries WHERE entry_id=?", (eid,)).fetchone()
+    if old and old[0] != rel:
+        if os.path.isfile(os.path.join(BANK_DIR, old[0])):
+            raise ValueError(f"重复 entry_id: {eid} ({old[0]}, {rel})")
+        _remember_alias(conn, old[0], eid)
+        _remember_alias(conn, _legacy_uid(old[0]), eid)
+    for alias in meta.get("path_aliases") or []:
+        _remember_alias(conn, alias, eid)
+        _remember_alias(conn, _legacy_uid(alias), eid)
+    columns = ",".join(fields)
+    updates = ",".join(f"{k}=excluded.{k}" for k in fields)
+    conn.execute(f"INSERT INTO entries(entry_id,hits,last_accessed,{columns}) "
+                 f"VALUES(?,?,?,{','.join('?' for k in fields)}) "
+                 f"ON CONFLICT(entry_id) DO UPDATE SET {updates}",
+                 (eid, int(meta.get("hits") or 0), meta.get("last_accessed", ""), *fields.values()))
+    rowid = conn.execute("SELECT id FROM entries WHERE entry_id=?", (eid,)).fetchone()[0]
+    if _has_fts(conn):
         conn.execute("DELETE FROM entries_fts WHERE rowid=?", (rowid,))
         conn.execute("INSERT INTO entries_fts(rowid, title, body) VALUES(?,?,?)",
-                     (rowid, meta.get("title", ""), body))
-    except sqlite3.OperationalError:
-        pass
+                     (rowid, fields["title"], body))
     return rowid
+
 
 def _make_summary(meta, body):
     """首行非标题正文作为摘要"""
@@ -417,38 +520,38 @@ def _make_summary(meta, body):
             return line[:80]
     return ""
 
-def rebuild_index(verbose=True):
-    conn = get_conn()
-    init_schema(conn)
-    # 使用信号只存在索引里（不写 frontmatter，避免 600 个文件反复改动/冲突），
-    # 重建前按 uid 备份 hits/last_accessed，重建后回填——否则每次重建都把访问反馈清零。
-    try:
-        keep = {u: (h, la) for u, h, la in conn.execute(
-            "SELECT uid, hits, last_accessed FROM entries").fetchall()}
-    except sqlite3.OperationalError:
-        keep = {}
-    conn.execute("DELETE FROM entries")
-    try:
-        # 旧版 unicode61 FTS 表不支持中文分词 → 重建为 trigram
+def rebuild_index(verbose=True, strict=False):
+    """Reconcile one filesystem snapshot while preserving rowids and device-local counters."""
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TEMP TABLE seen_entries(id INTEGER PRIMARY KEY)")
+        # Upgrade old unicode61 indexes and remove every pre-upgrade orphan.
         conn.execute("DROP TABLE IF EXISTS entries_fts")
-    except sqlite3.OperationalError:
-        pass
-    init_schema(conn)  # 重新创建 trigram FTS 表
-    n = 0
-    for fp in all_entry_files():
         try:
-            with open(fp, encoding="utf-8") as f:
-                text = f.read()
-            meta, body = parse_frontmatter(text)
-            uid = entry_rel_path(fp).replace("/", "__").replace(".md", "")
-            if uid in keep:
-                meta["hits"], meta["last_accessed"] = keep[uid]
-            index_file(conn, fp, meta, body)
-            n += 1
-        except Exception as e:
-            print(f"  [skip] {fp}: {e}")
-    conn.commit()
-    conn.close()
+            conn.execute("CREATE VIRTUAL TABLE entries_fts USING fts5(title, body, tokenize='trigram')")
+        except sqlite3.OperationalError:
+            try:
+                conn.execute("CREATE VIRTUAL TABLE entries_fts USING fts5(title, body)")
+            except sqlite3.OperationalError:
+                pass
+        for fp in all_entry_files():
+            conn.execute("SAVEPOINT entry")
+            try:
+                meta, body = parse_frontmatter(Path(fp).read_text(encoding="utf-8"))
+                rid = index_file(conn, fp, meta, body)
+                conn.execute("INSERT INTO seen_entries VALUES(?)", (rid,))
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                conn.execute("ROLLBACK TO entry")
+                if strict:
+                    raise
+                print(f"  [skip] {fp}: {exc}", file=sys.stderr)
+            finally:
+                conn.execute("RELEASE entry")
+        n = conn.execute("SELECT COUNT(*) FROM seen_entries").fetchone()[0]
+        conn.execute("DELETE FROM entries WHERE id NOT IN (SELECT id FROM seen_entries)")
+        conn.execute("DELETE FROM entry_aliases WHERE entry_id NOT IN (SELECT entry_id FROM entries)")
+        conn.commit()
     if verbose:
         print(f"索引重建完成：{n} 条记忆")
     return n
@@ -666,11 +769,9 @@ _AGENT_ENV = [
 def get_device_name():
     """设备名：config.json device.name 优先（hostname 常为 ADMINISTRATOR 这类无意义默认值，
     必须在各设备显式配置）；缺省退化 COMPUTERNAME 小写。"""
-    try:
-        return str(load_config().get("device", {}).get("name", "")).strip().lower()
-    except Exception:
-        pass
-    return os.environ.get("COMPUTERNAME", "unknown").strip().lower()
+    configured = str(load_config().get("device", {}).get("name") or "").strip()
+    return (configured or os.environ.get("COMPUTERNAME") or socket.gethostname() or "unknown").lower()
+
 
 # 环境强相关特征（写入时自动判 scope；零 LLM；v2.4 收窄避免跨机项目/共享路径误杀）
 _SHARED_PATH_RE = re.compile(r"[A-Za-z]:[/\\]+AgentMemory(?:[/\\][^\s，。；、）)]*)?", re.I)
@@ -745,43 +846,168 @@ def _merge_context_tags(tags, cwd=None):
 
 # ---- 命令实现 ----
 
-def _resolve_entry_path(ref):
-    """<arg_value><b88a6f17>按 uid 或相对 path 解析条目文件绝对路径；找不到返回 None。零 LLM。"""
-    conn = get_conn(); init_schema(conn)
-    row = conn.execute("SELECT path FROM entries WHERE uid=? OR path=? LIMIT 1", (ref, ref)).fetchone()
-    conn.close()
-    if row:
-        fp = os.path.join(BANK_DIR, row[0])
-        return fp if os.path.exists(fp) else None
-    # 文件系统兜底：手写/未重建索引的条目也能被 --supersedes 引用（防越界：必须仍在 bank 内）
-    if isinstance(ref, str) and ref.strip() and not os.path.isabs(ref):
-        fp = os.path.abspath(os.path.join(BANK_DIR, ref.replace("\\", "/")))
-        if fp.startswith(os.path.abspath(BANK_DIR) + os.sep) and os.path.isfile(fp):
-            return fp
+def _entry_exists(rel):
+    # User-supplied paths may only address regular Markdown entries in known bank folders.
+    bank = Path(BANK_DIR).resolve()
+    fp = (bank / rel).resolve()
+    return (fp.suffix == ".md" and fp.parent in
+            {bank / sub for sub in (INBOX_SUB, *(p[0] for p in CATEGORY_DIRS.values()))}
+            and fp.is_file())
+
+
+def resolve_entry_path(conn, ref):
+    if not isinstance(ref, str) or not ref:
+        return None
+    ref = ref.strip().replace(chr(92), "/")
+    row = conn.execute("SELECT path FROM entries WHERE entry_id=? OR uid=? OR path=?",
+                       (ref, ref, ref)).fetchone()
+    if not row:
+        row = conn.execute("SELECT e.path FROM entry_aliases a JOIN entries e ON e.entry_id=a.entry_id "
+                           "WHERE a.ref=?", (ref,)).fetchone()
+    if row and _entry_exists(row[0]):
+        return row[0]
+    if not os.path.isabs(ref) and _entry_exists(ref):
+        return entry_rel_path(os.path.join(BANK_DIR, ref))
+    # The first read on a fresh index (or after a manual file move) must also work.
+    # Scan only for references shaped like a UUID, path or previously published UID.
+    if re.fullmatch(r"[0-9a-fA-F-]{36}", ref) or ref.endswith(".md") or "__" in ref:
+        matches = []
+        for candidate in all_entry_files():
+            rel = entry_rel_path(candidate)
+            if not _entry_exists(rel):
+                continue
+            meta, _ = parse_frontmatter(Path(candidate).read_text(encoding="utf-8"))
+            aliases = meta.get("path_aliases") or []
+            if (ref in (entry_identity(meta, rel), _legacy_uid(rel)) or ref in aliases or
+                    any(_legacy_uid(alias) == ref for alias in aliases)):
+                matches.append(rel)
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    # Older consolidators removed the inbox path and stored no alias. Only accept an
+    # unambiguous same-basename match (including links in historical superseded_by fields).
+    if ref.startswith("inbox__") and "/" not in ref:
+        ref = "inbox/" + ref[len("inbox__"):] + ".md"
+    if is_inbox(ref) and ref.count("/") == 1 and ref.endswith(".md"):
+        matches = [sub + "/" + ref.split("/", 1)[1] for sub, _ in CATEGORY_DIRS.values()]
+        matches = [path for path in matches if _entry_exists(path)]
+        if len(matches) == 1:
+            return matches[0]
     return None
 
-def _apply_supersedes(old_ref, new_rel):
-    """旧条目标记 invalidated + superseded_by=new_rel（ADR-0001 演化路径）。返回 (ok, msg)。"""
-    if _probe_confined():
-        return False, (
-            f"受限环境 bank/ 不可写：新条目已写入，旧条目 {old_ref} 需在沙箱外执行 "
-            f"update {old_ref} --invalidate --supersede {new_rel}"
-        )
-    fp = _resolve_entry_path(old_ref)
-    if not fp:
-        return False, f"未找到被替代条目: {old_ref}"
-    with open(fp, encoding="utf-8") as f:
-        text = f.read()
-    meta, body = parse_frontmatter(text)
-    meta["status"] = "invalidated"
-    meta["superseded_by"] = new_rel
-    meta["updated_at"] = now_str()
-    with open(fp, "w", encoding="utf-8") as f:
-        f.write(build_frontmatter(meta, body))
-    conn = get_conn(); init_schema(conn)
-    index_file(conn, fp, meta, body)
-    conn.commit(); conn.close()
-    return True, f"旧条目已失效并指向新条目: {entry_rel_path(fp)} → {new_rel}"
+
+def _resolve_entry_path(ref):
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        rel = resolve_entry_path(conn, ref)
+    return os.path.join(BANK_DIR, rel) if rel else None
+
+
+def record_opened(rel):
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        if not isinstance(conn, _ReadOnlyConn):
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM entries WHERE path=?", (rel,)).fetchone() and _entry_exists(rel):
+                fp = Path(BANK_DIR, rel)
+                meta, body = parse_frontmatter(fp.read_text(encoding="utf-8"))
+                index_file(conn, fp, meta, body)
+        stamp = now_str()
+        conn.execute("UPDATE entries SET opened=opened+1, hits=hits+1, last_opened=?, "
+                     "last_accessed=? WHERE path=?", (stamp, stamp, rel))
+        conn.commit()
+
+
+def _finish_correction(conn, old_id, new_id, old_rel, new_rel, encoded_meta, body):
+    old_rel = resolve_entry_path(conn, old_id) or old_rel
+    old_fp = Path(BANK_DIR, old_rel)
+    old_meta, old_body = parse_frontmatter(old_fp.read_text(encoding="utf-8"))
+    if entry_identity(old_meta, old_rel) != old_id:
+        raise ValueError(f"更正目标的身份已改变: {old_rel}")
+    if old_meta.get("superseded_by") not in ("", None, new_id):
+        raise ValueError(f"此条目已有其他后继: {old_id}")
+    new_meta = json.loads(encoded_meta)
+    indexed = conn.execute("SELECT path FROM entries WHERE entry_id=?", (new_id,)).fetchone()
+    if indexed and _entry_exists(indexed[0]):
+        new_rel = indexed[0]
+    new_fp = Path(BANK_DIR, new_rel)
+    if new_fp.exists():
+        current, actual_body = parse_frontmatter(new_fp.read_text(encoding="utf-8"))
+        if (current.get("entry_id") != new_id or current.get("correction_digest") !=
+                new_meta["correction_digest"] or current.get("supersedes") != old_id):
+            raise ValueError(f"更正内容与操作记录冲突: {new_id}")
+        new_meta, body = current, actual_body
+    else:
+        _write_markdown(new_fp, new_meta, body)
+    index_file(conn, new_fp, new_meta, body)
+    if old_meta.get("superseded_by") != new_id or old_meta.get("status") != "invalidated":
+        old_meta.update(status="invalidated", superseded_by=new_id, updated_at=now_str())
+        _write_markdown(old_fp, old_meta, old_body)
+    index_file(conn, old_fp, old_meta, old_body)
+    conn.execute("DELETE FROM pending_corrections WHERE old_id=?", (old_id,))
+    return new_rel
+
+
+def _recover_corrections(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for intent in conn.execute("SELECT old_id,new_id,old_rel,new_rel,meta,body FROM pending_corrections").fetchall():
+            _finish_correction(conn, *intent)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    refresh_existing_preload()
+
+
+def _entry_sub(meta):
+    if meta.get("stage") == INBOX_SUB:
+        return INBOX_SUB
+    return CATEGORY_DIRS.get(meta["category"], ("lessons/patterns", "模式"))[0]
+
+
+def _correct_entry(conn, ref, meta, body, operation_id):
+    # Commit intent before touching either canonical file. BEGIN IMMEDIATE serializes CLI
+    # writers and daemon workers; the next opening of this index replays an interrupted intent.
+    conn.execute("BEGIN IMMEDIATE")
+    old_rel = resolve_entry_path(conn, ref)
+    if not old_rel:
+        raise ValueError(f"--supersedes 指向的条目不存在: {ref}")
+    old_meta, _ = parse_frontmatter(Path(BANK_DIR, old_rel).read_text(encoding="utf-8"))
+    old_id = entry_identity(old_meta, old_rel)
+    fields = {k: meta.get(k) for k in ("title", "category", "type", "confidence", "secret", "applies_to")}
+    fields["stage"] = _entry_sub(meta)
+    fields["tags"] = sorted(t for t in meta.get("tags", []) if not t.startswith(("device:", "agent:", "project:")))
+    fields["source"] = "" if str(meta.get("source", "")).startswith("session@") else meta.get("source")
+    digest = hashlib.sha256(json.dumps([old_id, fields, body], sort_keys=True,
+                                       ensure_ascii=False).encode()).hexdigest()
+    new_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "agentmemory:correction:" + (operation_id or digest)))
+    pending = conn.execute("SELECT new_id FROM pending_corrections WHERE old_id=?", (old_id,)).fetchone()
+    if pending:
+        conn.rollback()
+        _recover_corrections(conn)
+        return _correct_entry(conn, ref, meta, body, operation_id)
+    if old_meta.get("superseded_by") not in (None, "", new_id):
+        raise ValueError(f"此条目已有其他后继: {old_id}")
+    registered = conn.execute("SELECT path FROM entries WHERE entry_id=?", (new_id,)).fetchone()
+    existing = registered[0] if registered and _entry_exists(registered[0]) else None
+    if not existing and old_meta.get("superseded_by") == new_id:
+        existing = resolve_entry_path(conn, new_id)
+    if existing:
+        prior, _ = parse_frontmatter(Path(BANK_DIR, existing).read_text(encoding="utf-8"))
+        if prior.get("correction_digest") != digest:
+            raise ValueError("操作 ID 已用于其他更正")
+        if old_meta.get("superseded_by") == new_id and old_meta.get("status") == "invalidated":
+            conn.commit()
+            refresh_existing_preload()
+            return existing
+    meta.update(entry_id=new_id, supersedes=old_id, correction_digest=digest)
+    # Derived filename lets retried operations find an unindexed file after interruption.
+    new_rel = existing or f"{_entry_sub(meta)}/{new_id}-{slugify(meta['title'])}.md"
+    intent = (old_id, new_id, old_rel, new_rel, json.dumps(meta, ensure_ascii=False), body)
+    conn.execute("INSERT INTO pending_corrections VALUES(?,?,?,?,?,?)", intent)
+    conn.commit()
+    _recover_corrections(conn)
+    return resolve_entry_path(conn, new_id) or new_rel
 
 def _build_meta(title, tags, category, confidence, source, secret, mtype, pinned, applies_to=""):
     meta = {
@@ -805,7 +1031,7 @@ def _build_meta(title, tags, category, confidence, source, secret, mtype, pinned
         meta["applies_to"] = applies_to    # 经验适用边界（不填则不写该字段，保持 frontmatter 精简）
     return meta
 
-def _daemon_write(meta, body):
+def _daemon_write(meta, body, supersedes=None, operation_id=None):
     """受限沙箱：把新增条目交给常驻 daemon 落盘（daemon 在沙箱外，能直写 bank/）。
 
     走的是 daemon 的 add 通道（与 CLI 同一套 _write_entry 语义：类型推断、敏感拦截、
@@ -813,6 +1039,8 @@ def _daemon_write(meta, body):
     """
     payload = {
         "cmd": "add",
+        "supersedes": supersedes,
+        "operation_id": operation_id,
         "body": body,
         "title": meta.get("title", ""),
         "type": meta.get("type", ""),
@@ -821,7 +1049,7 @@ def _daemon_write(meta, body):
         "confidence": meta.get("confidence", "medium"),
         "source": meta.get("source", ""),
         "secret": bool(meta.get("secret")),
-        "stage": meta.get("stage", INBOX_SUB),
+        "stage": meta.get("stage", "curated"),
         "applies_to": meta.get("applies_to", ""),
     }
     try:
@@ -837,36 +1065,26 @@ def _daemon_write(meta, body):
     return rel
 
 
-def _write_entry(meta, body):
-    """落盘 + 索引。返回 rel_path。受限沙箱下改由 daemon 落盘。
-
-    meta["stage"] == "inbox" → 落 bank/inbox/（暂存区），否则落 curated 的 category 目录。
-    """
+def _write_entry(meta, body, supersedes=None, operation_id=None):
+    if operation_id and not supersedes:
+        raise ValueError("--operation-id 需要 --supersedes")
     if _probe_confined():
-        return _daemon_write(meta, body)
-    if meta.get("stage") == INBOX_SUB:
-        sub = INBOX_SUB
-    else:
-        sub = CATEGORY_DIRS.get(meta["category"], ("lessons/patterns", "模式"))[0]
-    d = os.path.join(BANK_DIR, sub)
-    os.makedirs(d, exist_ok=True)
-    # 毫秒级时间戳 + 短随机串，防止同秒多次写入互相覆盖（v2 自动捕获高频写入）
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
-    fn = f"{stamp}-{slugify(meta['title'])}.md"
-    fp = os.path.join(d, fn)
-    # 极端情况下仍冲突则追加随机后缀
-    n = 0
-    while os.path.exists(fp) and n < 10:
-        fp = os.path.join(d, f"{stamp}-{n}-{slugify(meta['title'])}.md")
-        n += 1
-    with open(fp, "w", encoding="utf-8") as f:
-        f.write(build_frontmatter(meta, body))
-    conn = get_conn()
-    init_schema(conn)
-    index_file(conn, fp, meta, body)
-    conn.commit()
-    conn.close()
-    return entry_rel_path(fp)
+        return _daemon_write(meta, body, supersedes, operation_id)
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        if supersedes:
+            return _correct_entry(conn, supersedes, meta, body, operation_id)
+        conn.execute("BEGIN IMMEDIATE")
+        eid = str(uuid.uuid4())
+        meta["entry_id"] = eid
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+        rel = f"{_entry_sub(meta)}/{stamp}-{eid[:8]}-{slugify(meta['title'])}.md"
+        fp = Path(BANK_DIR, rel)
+        _write_markdown(fp, meta, body)
+        index_file(conn, fp, meta, body)
+        conn.commit()
+    refresh_existing_preload()
+    return rel
 
 def cmd_add(args):
     """add — 支持极简降级: add "一句话"；低置信手动路径交互确认（Q6）。"""
@@ -917,7 +1135,7 @@ def cmd_add(args):
 
     # v2.1 更正流：--supersedes 先验后写（目标不存在则拒绝，避免写完接不上链）
     sup_ref = getattr(args, "supersedes", None)
-    if sup_ref and not _resolve_entry_path(sup_ref):
+    if sup_ref and not _probe_confined() and not _resolve_entry_path(sup_ref):
         print(f"错误：--supersedes 指向的条目不存在: {sup_ref}")
         return 1
 
@@ -961,16 +1179,15 @@ def cmd_add(args):
     if hint:
         print(hint)
 
-    rel = _write_entry(meta, body)
+    rel = _write_entry(meta, body, sup_ref, getattr(args, "operation_id", None))
     print(f"已添加: {rel}  type={meta['type']} category={meta['category']}" + (" 🔒secret" if secret else ""))
     if sup_ref:
-        ok, msg = _apply_supersedes(sup_ref, rel)
-        print(("✓ " + msg) if ok else ("⚠️ " + msg))
+        print(f"✓ 旧条目已失效并指向新条目: {sup_ref} → {rel}")
     return 0
 
 def capture_entry(body, title="", category=None, mtype=None, tags=None, confidence="medium",
                   source=None, secret=False, stage=INBOX_SUB, scope=None, applies_to="",
-                  supersedes=None, cwd=None):
+                  supersedes=None, cwd=None, operation_id=None):
     """统一编程写入入口（供 daemon.py / MCP / 扩展复用，避免与 CLI 语义漂移）。
 
     完整保留：类型/分类/标签推断、溯源标签（project/agent/device）、scope 推断、
@@ -1017,11 +1234,8 @@ def capture_entry(body, title="", category=None, mtype=None, tags=None, confiden
     if conflicts:
         meta["conflicts"] = [c["path"] for c in conflicts]
 
-    rel = _write_entry(meta, body)
-    sup_res = None
-    if supersedes:
-        sup_ok, sup_msg = _apply_supersedes(supersedes, rel)
-        sup_res = {"ok": sup_ok, "msg": sup_msg}
+    rel = _write_entry(meta, body, supersedes, operation_id)
+    sup_res = {"ok": True, "msg": f"旧条目已失效: {supersedes}"} if supersedes else None
     return {
         "path": rel,
         "type": meta["type"],
@@ -1083,14 +1297,13 @@ def cmd_capture(args):
     if hint:
         print(hint)
 
-    rel = _write_entry(meta, body)
+    sup_ref = getattr(args, "supersedes", None)
+    rel = _write_entry(meta, body, sup_ref, getattr(args, "operation_id", None))
     stage_note = " (inbox，待 consolidate 提级)" if meta.get("stage") == INBOX_SUB else ""
     print(f"已捕获: {rel}  type={meta['type']} category={meta['category']}"
           + (" 🔒secret" if secret else "") + stage_note)
-    sup_ref = getattr(args, "supersedes", None)
     if sup_ref:
-        ok, msg = _apply_supersedes(sup_ref, rel)
-        print(("✓ " + msg) if ok else ("⚠️ " + msg))
+        print(f"✓ 旧条目已失效并指向新条目: {sup_ref} → {rel}")
     return 0
 
 # ---------------- 检索：切词 + 多因子排序 ----------------
@@ -1191,28 +1404,28 @@ def _long_term_profile(conn, term):
     return ([(u, w / s) for u, w in prof] if s else []), len(units)
 
 
-def _rank_rows(conn, q, rows):
+def _rank_rows(conn, q, rows, eligible_sql, filters):
     """对已过滤行做多因子排序，返回 [(score, row)]；score 为 0-100 显示值。
 
-    final = 0.60×相关 + 0.25×新鲜 + 0.10×重要度 + 0.05×访问次数
-    相关 = 0.65×词覆盖率 + 0.35×bm25（归一化）
+    先按适用范围选择候选，词覆盖率决定基础分，新鲜度、重要度与打开次数调节排序。
+    同分使用 BM25 和实际打开次数打破平局。
     """
     terms = split_query(q)
     if not terms:
         # 无查询词：保持原行为（按访问次数）
         return sorted(((r[6] * 0.1, r) for r in rows), key=lambda x: -x[0])
 
-    allowed = {r[0] for r in rows}
+    eligible = " AND EXISTS (SELECT 1 FROM entries WHERE id=entries_fts.rowid AND " + eligible_sql + ")"
     strength = {}   # rowid -> bm25 强度（越大越相关）
     fq = build_fts_query(terms)
     if fq:
         try:
             for rid, sc in conn.execute(
                 "SELECT rowid, bm25(entries_fts) FROM entries_fts "
-                "WHERE entries_fts MATCH ? ORDER BY bm25(entries_fts) LIMIT 400", (fq,)
+                "WHERE entries_fts MATCH ?" + eligible + " ORDER BY bm25(entries_fts) LIMIT 400",
+                [fq, *filters]
             ):
-                if rid in allowed:
-                    strength[rid] = -float(sc)      # FTS5 bm25 越小越相关，取负
+                strength[rid] = -float(sc)      # FTS5 bm25 越小越相关，取负
         except sqlite3.OperationalError:
             pass
     # 短词兜底：2 字中文在 trigram 下无法匹配，走 LIKE（同时兜住整词精确命中）
@@ -1220,10 +1433,10 @@ def _rank_rows(conn, q, rows):
         pat = "%" + t.replace("%", "").replace("_", "") + "%"
         try:
             for (rid,) in conn.execute(
-                "SELECT rowid FROM entries_fts WHERE title LIKE ? OR body LIKE ? LIMIT 400", (pat, pat)
+                "SELECT rowid FROM entries_fts WHERE (title LIKE ? OR body LIKE ?)" + eligible + " LIMIT 400",
+                [pat, pat, *filters]
             ):
-                if rid in allowed:
-                    strength.setdefault(rid, 0.0)
+                strength.setdefault(rid, 0.0)
         except sqlite3.OperationalError:
             pass
     if not strength:
@@ -1293,9 +1506,99 @@ def _rank_rows(conn, q, rows):
     return [(s, r) for s, _bm, r in scored]
 
 
+def read_entry_snapshot(rel):
+    """Read metadata and content together, from a current Markdown entry inside bank."""
+    rel = str(rel).replace(chr(92), "/")
+    allowed = {INBOX_SUB, *(v[0] for v in CATEGORY_DIRS.values())}
+    if rel.rpartition("/")[0] not in allowed or not rel.endswith(".md") or ":" in rel:
+        return None
+    fp = os.path.join(BANK_DIR, rel)
+    expected = os.path.join(os.path.realpath(BANK_DIR), *rel.split("/"))
+    if os.path.normcase(os.path.realpath(fp)) != os.path.normcase(expected):
+        return None
+    try:
+        with open(fp, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeError):
+        return None
+    meta, body = parse_frontmatter(text)
+    return (meta, body, text) if meta else None
+
+
+def public_card(rel, row_id, hits, score, *, device="all", category=None, tag=None,
+                statuses=("active",)):
+    snapshot = read_entry_snapshot(rel)
+    if not snapshot:
+        return None
+    meta, body, _ = snapshot
+    status = meta.get("status", "active")
+    tags = ",".join(meta.get("tags") or [])
+    cat = normalize_category(meta.get("category", ""), rel)
+    if status not in statuses or category and cat != category or tag and tag not in tags:
+        return None
+    scope, origin = _device_view(tags)
+    if device not in ("all", None) and scope == "scope:device":
+        want = get_device_name() if device == "local" else device
+        if origin and origin != want:
+            return None
+    card = {"id": row_id, "hits": hits, "score": score, "status": status,
+            "secret": bool(meta.get("secret"))}
+    if card["secret"]:
+        return dict(card, path=entry_identity(meta, rel), title="敏感条目",
+                    category="", confidence="", type="", tags="", verified_at="",
+                    applies_to="", summary="")
+    return dict(card, path=rel, title=meta.get("title", ""), tags=tags, category=cat,
+                confidence=meta.get("confidence", "medium"), type=meta.get("type", "belief"),
+                summary=_make_summary(meta, body), verified_at=meta.get("verified_at", ""),
+                applies_to=meta.get("applies_to", ""))
+
+
+def model_sources(hits):
+    """Yield current, active, nonsecret source snapshots for each requested reference."""
+    for hit in hits:
+        if hit.get("secret"):
+            continue
+        rel = hit["path"]
+        snapshot = read_entry_snapshot(rel)
+        if snapshot:
+            meta, body, _ = snapshot
+            if meta.get("status", "active") == "active" and not meta.get("secret"):
+                yield rel, meta, body
+
+
+def model_evidence(hits):
+    return [{"path": rel, "title": meta.get("title", ""), "body": body[:500],
+             "category": normalize_category(meta.get("category"), rel),
+             "type": meta.get("type", "belief")} for rel, meta, body in model_sources(hits)]
+
+
+def read_local_entry(ref, force=False):
+    fp = _resolve_entry_path(ref)
+    rel = entry_rel_path(fp) if fp else ""
+    snapshot = read_entry_snapshot(rel)
+    if not snapshot:
+        raise FileNotFoundError("未找到条目")
+    meta, _, text = snapshot
+    if meta.get("secret") and force is not True:
+        raise PermissionError("敏感条目（secret），读取需确认: --force / force=true")
+    record_opened(rel)
+    return rel, meta, text
+
+
+def refresh_existing_preload():
+    """Refresh already-published local injection artifacts following a bank mutation."""
+    from build_preload import build_preload
+    from build_summary import ensure_current_summary
+    root = os.path.dirname(os.path.abspath(BANK_DIR))
+    if os.path.isfile(os.path.join(root, "PRELOAD.md")):
+        build_preload(verbose=False, path=os.path.join(root, "PRELOAD.md"))
+    elif os.path.isfile(os.path.join(root, "PRELOAD_SUMMARY.md")):
+        ensure_current_summary(os.path.join(root, "PRELOAD_SUMMARY.md"))
+
+
 _SEARCH_SELECT = (
-    "SELECT id, path, title, tags, category, confidence, hits, status, summary, verified_at, "
-    "secret, type, pinned, updated_at, applies_to FROM entries WHERE status='active'"
+    "SELECT id, path, title, tags, category, confidence, opened, status, summary, verified_at, "
+    "secret, type, pinned, updated_at, applies_to, hits, shown FROM entries WHERE "
 )
 
 
@@ -1308,7 +1611,7 @@ def search_items(q, limit=10, category=None, tag=None, device="all", bump_hits=T
     init_schema(conn)
     conn = rebuild_if_empty(conn)
     q = (q or "").strip()
-    sql = _SEARCH_SELECT
+    sql = "status='active'"
     params = []
     if category:
         sql += " AND category=?"
@@ -1316,34 +1619,32 @@ def search_items(q, limit=10, category=None, tag=None, device="all", bump_hits=T
     if tag:
         sql += " AND tags LIKE ?"
         params.append(f"%{tag}%")
-    rows = conn.execute(sql, params).fetchall()
-    scored = _rank_rows(conn, q, rows)
-    # v2.2 设备过滤：local 只看本机专属+global+未知来源；<name> 看指定设备
     if device and device != "all":
         want = get_device_name() if device == "local" else device
-        kept = []
-        for s, r in scored:
-            scope, dv = _device_view(r[3])          # r[3] = tags
-            if scope == "scope:device" and dv not in ("", want):
-                continue
-            kept.append((s, r))
-        scored = kept
+
+        def visible_on_device(tags):
+            scope, origin = _device_view(tags)
+            return scope != "scope:device" or origin in ("", want)
+
+        conn.create_function("visible_on_device", 1, visible_on_device)
+        sql += " AND visible_on_device(tags)"
+    rows = conn.execute(_SEARCH_SELECT + sql, params).fetchall()
+    scored = _rank_rows(conn, q, rows, sql, params)
     out = []
-    for score, r in scored[:limit]:
-        out.append({
-            "id": r[0], "path": r[1], "title": r[2], "tags": r[3],
-            "category": r[4], "confidence": r[5], "hits": r[6],
-            "status": r[7], "summary": r[8], "verified_at": r[9], "secret": bool(r[10]),
-            "type": r[11], "score": round(score, 1),
-            "applies_to": (r[14] if len(r) > 14 else "") or "",
-        })
-    # P1：检索命中即计访问（此前仅 get 计数，排序/预热用的 hits 几乎恒为 0）
+    for score, r in scored:
+        if len(out) >= limit:
+            break
+        card = public_card(r[1], r[0], r[15], round(score, 1), category=category, tag=tag, device=device)
+        if card:
+            card.update(opened=r[6], shown=r[16])
+            out.append(card)
+    # 展示只计 shown，hits 保留作历史总数。只有成功打开全文才更新阅读信号。
     if out and bump_hits:
         ids = [it["id"] for it in out]
         try:
             conn.execute(
-                "UPDATE entries SET hits=hits+1, last_accessed=? WHERE id IN (%s)" % ",".join("?" * len(ids)),
-                [now_str()] + ids,
+                "UPDATE entries SET shown=shown+1, hits=hits+1 WHERE id IN (%s)" % ",".join("?" * len(ids)),
+                ids,
             )
             conn.commit()
         except sqlite3.Error:
@@ -1359,19 +1660,21 @@ def cmd_search(args):
     out = None
     if _probe_confined() and not args.category and not args.tag:
         try:
-            out = daemon_call({"cmd": "search", "query": q, "limit": args.limit}).get("hits")
+            device = getattr(args, "device", None) or "all"
+            remote = daemon_call({"cmd": "search", "query": q, "limit": args.limit, "device": device})
+            out = []
+            for hit in remote.get("hits", []):
+                fp = _resolve_entry_path(hit["path"])
+                if fp:
+                    card = public_card(entry_rel_path(fp), hit["id"], hit["hits"], hit["score"], device=device)
+                    if card:
+                        card.update(opened=hit.get("opened", 0), shown=hit.get("shown", 0))
+                        out.append(card)
         except RuntimeError:
             out = None
     if not out:
         out = search_items(q, limit=args.limit, category=args.category, tag=args.tag,
                            device=getattr(args, "device", None) or "all")
-    for it in out:   # daemon JSON 与本地字典同源，这里只补键防 KeyError
-        it.setdefault("verified_at", "")
-        it.setdefault("tags", "")
-        it.setdefault("type", "")
-        it.setdefault("summary", "")
-        it.setdefault("hits", 0)
-        it.setdefault("secret", False)
     local_dev = get_device_name()      # 输出端设备标注用
 
     # Q8: synthesize 综合检索（冷路径，LLM；强制来源标注）
@@ -1382,7 +1685,7 @@ def cmd_search(args):
         return _synthesize(q, out)
 
     # v2.2 P2：同主题多版本标注（版本演进歧义在读取端可见；阈值0.45覆盖"同前缀演进链"）
-    multi_groups = cluster_by_title(out, threshold=0.45)
+    multi_groups = cluster_by_title([it for it in out if not it["secret"]], threshold=0.45)
     cluster_info = {}   # path -> {size, is_latest, latest_path}
     for g in multi_groups:
         for it in g["items"]:
@@ -1437,33 +1740,29 @@ def cmd_search(args):
 
 def _synthesize(q, hits):
     """LLM 综合回答。每条结论强制 [来源:path]；无命中在上层已拦截。"""
-    cfg = load_config().get("synthesize", {})
-    provider = cfg.get("llm", {})
-    env = {}
+    answer, code = synthesize_answer(q, hits, load_config().get("synthesize", {}).get("llm", {}))
+    print(answer)
+    return code
+
+
+def synthesize_answer(q, hits, provider):
+    brief = model_evidence(hits)
+    if not brief:
+        return "记忆库无可用于综合回答的记录。", 0
+    key_name = provider.get("env_key", "DEEPSEEK_API_KEY")
+    api_key = os.environ.get(key_name, "")
     env_path = os.path.join(ROOT, ".env")
-    if os.path.exists(env_path):
-        for line in open(env_path, encoding="utf-8"):
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                env[k.strip()] = v.strip()
-    api_key = env.get(provider.get("env_key", "DEEPSEEK_API_KEY"), "")
+    if not api_key and os.path.isfile(env_path):
+        with open(env_path, encoding="utf-8") as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.strip() == key_name:
+                    api_key = value.strip()
+                    break
     if not api_key:
-        print("⚠️ synthesize 需要 LLM 配置（config.json synthesize.llm + .env key）")
-        print("降级为普通检索结果:")
-        for it in hits:
-            print(f"  [{it['score']:>5}] {it['category']}/{it['title']}  path={it['path']}")
-        return 0
-    brief = []
-    for it in hits:
-        fp = os.path.join(BANK_DIR, it["path"])
-        try:
-            with open(fp, encoding="utf-8") as f:
-                body = f.read()
-            _, body_txt = parse_frontmatter(body)
-            brief.append({"path": it["path"], "title": it["title"], "body": body_txt[:500]})
-        except OSError:
-            brief.append({"path": it["path"], "title": it["title"], "body": "(读取失败)"})
+        lines = ["（未配置 LLM key，降级为命中列表）"]
+        lines.extend(f"{it['category']}/{it['title']}  path={it['path']}" for it in brief)
+        return "\n".join(lines), 0
     prompt = (
         "你是记忆库问答助手。基于以下记忆条目回答用户问题。\n"
         "硬性规则：\n"
@@ -1484,15 +1783,14 @@ def _synthesize(q, hits):
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            print(data["choices"][0]["message"]["content"])
+            return data["choices"][0]["message"]["content"], 0
     except Exception as e:
-        print(f"synthesize 调用失败: {e}")
-        return 1
-    return 0
+        return f"synthesize 调用失败: {e}", 1
+
 
 def rebuild_if_empty(conn):
     n = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-    if n == 0:
+    if n == 0 and not isinstance(conn, _ReadOnlyConn):
         conn.close()
         rebuild_index(verbose=False)
         return get_conn()
@@ -1526,25 +1824,14 @@ def cmd_consolidate(args):
     return r.returncode
 
 def cmd_get(args):
-    conn = get_conn()
-    init_schema(conn)
-    row = conn.execute("SELECT path, secret, type, pinned, superseded_by, status FROM entries WHERE uid=? OR path=? LIMIT 1",
-                       (args.id, args.id)).fetchone()
-    if not row:
-        print(f"未找到: {args.id}")
-        return 1
-    path, secret, mtype, pinned, superseded_by, status = row
-    if secret and not args.force:
-        print(f"🔒 敏感条目（secret），读取需确认: --force")
-        print(f"   路径: {path}")
-        return 2
-    fp = os.path.join(BANK_DIR, path)
-    with open(fp, encoding="utf-8") as f:
-        text = f.read()
-    # Q9: 读取信号（双信号之一）
-    conn.execute("UPDATE entries SET hits=hits+1, last_accessed=? WHERE path=?", (now_str(), path))
-    conn.commit()
-    conn.close()
+    try:
+        path, meta, text = read_local_entry(args.id, args.force)
+    except (FileNotFoundError, PermissionError) as exc:
+        print(str(exc))
+        return 2 if isinstance(exc, PermissionError) else 1
+    status = meta.get("status")
+    superseded_by = meta.get("superseded_by")
+    mtype, pinned = meta.get("type"), meta.get("pinned")
     print(text)
     if status == "invalidated":
         print(f"\n⚠️ 此条目已被标记失效（invalidated）")
@@ -1554,85 +1841,179 @@ def cmd_get(args):
         print(f"ℹ️ type={mtype}" + (" 📌pinned" if pinned else ""))
     return 0
 
+def mutate_entry(ref, changes, *, opened=False):
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        rel = resolve_entry_path(conn, ref)
+        if not rel:
+            raise ValueError(f"未找到: {ref}")
+        fp = Path(BANK_DIR, rel)
+        meta, body = parse_frontmatter(fp.read_text(encoding="utf-8"))
+        if changes.get("superseded_by"):
+            successor = resolve_entry_path(conn, changes["superseded_by"])
+            if not successor or successor == rel:
+                raise ValueError("沿革关系需要另一个可解析的条目")
+            next_meta, _ = parse_frontmatter(Path(BANK_DIR, successor).read_text(encoding="utf-8"))
+            changes = dict(changes, superseded_by=entry_identity(next_meta, successor))
+        meta.update(changes, updated_at=now_str())
+        _write_markdown(fp, meta, body)
+        index_file(conn, fp, meta, body)
+        if opened:
+            stamp = now_str()
+            conn.execute("UPDATE entries SET opened=opened+1,hits=hits+1,last_opened=?,last_accessed=? "
+                         "WHERE path=?", (stamp, stamp, rel))
+        conn.commit()
+    refresh_existing_preload()
+    return rel
+
+
+def identity_migration_plan():
+    """Scan only canonical files. A preview never opens or migrates INDEX.db."""
+    refs, records = {}, []
+    for fp in all_entry_files():
+        raw = Path(fp).read_bytes().decode("utf-8")
+        rel = entry_rel_path(fp)
+        meta, _ = parse_frontmatter(raw.replace("\r\n", "\n"))
+        if not meta:
+            raise ValueError(f"条目头无法解析: {rel}")
+        eid = entry_identity(meta, rel)
+        aliases = meta.get("path_aliases") or []
+        for ref in [eid, rel, _legacy_uid(rel)] + [item for alias in aliases for item in (alias, _legacy_uid(alias))]:
+            if ref in refs and refs[ref] != rel:
+                raise ValueError(f"条目 ID 或引用冲突: {rel}, {refs[ref]}")
+            refs[ref] = rel
+        records.append((rel, meta, raw, eid))
+    ids = {rel: eid for rel, _, _, eid in records}
+    plan = []
+    for rel, meta, raw, eid in records:
+        changes = {}
+        if meta.get("entry_id") != eid:
+            changes["entry_id"] = eid
+        successor = meta.get("superseded_by")
+        if successor:
+            target = refs.get(successor)
+            if target is None and is_inbox(successor):
+                matches = [r for r in ids if Path(r).name == Path(successor).name]
+                if len(matches) == 1:
+                    target = matches[0]
+            if not target or target == rel:
+                raise ValueError(f"沿革引用无法唯一解析: {rel} → {successor}")
+            if successor != ids[target]:
+                changes["superseded_by"] = ids[target]
+        if changes:
+            plan.append((rel, raw, changes))
+    return records, plan
+
+
+def cmd_migrate_identities(args):
+    records, plan = identity_migration_plan()
+    print(f"条目 {len(records)}，需要更新 {len(plan)}，可解析沿革 {sum(bool(m.get('superseded_by')) for _, m, _, _ in records)}")
+    if not args.apply or not plan:
+        return 0
+    if _refuse_write("migrate-identities"):
+        return 1
+    parent = Path(args.backup_dir or tempfile.gettempdir()).resolve()
+    bank = Path(BANK_DIR).resolve()
+    if bank == parent or bank in parent.parents:
+        raise ValueError("请将迁移备份放在 bank/ 以外")
+    parent.mkdir(parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix="agentmemory-migration-", dir=parent))
+    print(f"迁移前快照: {backup}")
+    with closing(get_conn()) as conn:
+        # Backup the pre-upgrade schema and local counters, including committed WAL pages.
+        with closing(sqlite3.connect(backup / "INDEX.db")) as target:
+            conn.backup(target)
+        init_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        records, plan = identity_migration_plan()
+        ids = {rel: eid for rel, _, _, eid in records}
+        saved_usage = {}
+        for rel, rid, hits, opened, shown, accessed, last_opened in conn.execute(
+                "SELECT path,id,hits,opened,shown,last_accessed,last_opened FROM entries"):
+            target = rel if rel in ids else resolve_entry_path(conn, rel)
+            if target in ids:
+                saved_usage[ids[target]] = (rid, hits, opened, shown, accessed, last_opened)
+        for rel, _, _, _ in records:
+            target = backup / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(BANK_DIR, rel), target)
+        for rel, raw, changes in plan:
+            fp = Path(BANK_DIR, rel)
+            if fp.read_bytes().decode("utf-8") != raw:
+                raise ValueError(f"迁移期间文件已变化: {rel}")
+            # Preserve original CRLF/LF, comments and body bytes. Rewrite only changed keys.
+            lines = raw.splitlines(keepends=True)
+            end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+            newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
+            for key, value in changes.items():
+                for i in range(1, end):
+                    if lines[i].split(":", 1)[0].strip() == key:
+                        lines[i] = f"{key}: {value}{newline}"
+                        break
+                else:
+                    lines.insert(end, f"{key}: {value}{newline}")
+                    end += 1
+            updated = "".join(lines)
+            _write_atomic(fp, updated)
+            meta, body = parse_frontmatter(updated.replace("\r\n", "\n"))
+            index_file(conn, fp, meta, body)
+        conn.commit()
+    count = rebuild_index(verbose=False, strict=True)
+    with closing(get_conn()) as conn:
+        if count != len(records):
+            raise ValueError("迁移后条目数不一致")
+        for eid, usage in saved_usage.items():
+            current = conn.execute("SELECT id,hits,opened,shown,last_accessed,last_opened FROM entries "
+                                   "WHERE entry_id=?", (eid,)).fetchone()
+            if current != usage:
+                raise ValueError(f"迁移后本机使用记录不一致: {eid}")
+        if _has_fts(conn):
+            mismatch = conn.execute("SELECT EXISTS(SELECT id FROM entries EXCEPT SELECT rowid FROM entries_fts) "
+                                    "OR EXISTS(SELECT rowid FROM entries_fts EXCEPT SELECT id FROM entries)").fetchone()[0]
+            if mismatch:
+                raise ValueError("迁移后全文索引行号不一致")
+    if identity_migration_plan()[1]:
+        raise RuntimeError("迁移复核发现尚未更新的文件")
+    refresh_existing_preload()
+    return 0
+
+
 def cmd_update(args):
     if _refuse_write("update"):
         return 1
-    conn = get_conn()
-    init_schema(conn)
-    row = conn.execute("SELECT path FROM entries WHERE uid=? OR path=? LIMIT 1", (args.id, args.id)).fetchone()
-    if not row:
-        print(f"未找到: {args.id}")
-        return 1
-    fp = os.path.join(BANK_DIR, row[0])
-    with open(fp, encoding="utf-8") as f:
-        text = f.read()
-    meta, body = parse_frontmatter(text)
-    if args.hits:
-        meta["hits"] = int(meta.get("hits", 0)) + 1
-    if args.status:
-        meta["status"] = args.status
-    if args.confidence:
-        meta["confidence"] = args.confidence
-    if args.type:
-        meta["type"] = args.type
+    changes = {key: getattr(args, key) for key in ("status", "confidence", "type")
+               if getattr(args, key, None)}
     if args.pin is not None:
-        meta["pinned"] = args.pin
+        changes["pinned"] = args.pin
     if args.invalidate:
-        meta["status"] = "invalidated"
+        changes["status"] = "invalidated"
     if args.supersede:
-        meta["superseded_by"] = args.supersede
-    meta["updated_at"] = now_str()
-    with open(fp, "w", encoding="utf-8") as f:
-        f.write(build_frontmatter(meta, body))
-    index_file(conn, fp, meta, body)
-    conn.commit()
-    conn.close()
-    print(f"已更新: {entry_rel_path(fp)} (type={meta.get('type')}, status={meta.get('status')}, hits={meta.get('hits')})")
+        changes["superseded_by"] = args.supersede
+    if getattr(args, "secret", None) is not None:
+        changes["secret"] = args.secret
+    print(f"已更新: {mutate_entry(args.id, changes, opened=args.hits)}")
     return 0
+
 
 def cmd_archive(args):
     if _refuse_write("archive"):
         return 1
-    conn = get_conn()
-    init_schema(conn)
-    row = conn.execute("SELECT path FROM entries WHERE uid=? OR path=? LIMIT 1", (args.id, args.id)).fetchone()
-    if not row:
-        print(f"未找到: {args.id}")
-        return 1
-    fp = os.path.join(BANK_DIR, row[0])
-    with open(fp, encoding="utf-8") as f:
-        text = f.read()
-    meta, body = parse_frontmatter(text)
-    meta["status"] = "archived"
-    meta["updated_at"] = now_str()
-    with open(fp, "w", encoding="utf-8") as f:
-        f.write(build_frontmatter(meta, body))
-    index_file(conn, fp, meta, body)
-    conn.commit()
-    conn.close()
-    print(f"已归档: {entry_rel_path(fp)}")
+    print(f"已归档: {mutate_entry(args.id, {'status': 'archived'})}")
     return 0
 
 def cmd_list(args):
     conn = get_conn()
     init_schema(conn)
-    sql = "SELECT path, title, category, hits, status, verified_at, type, pinned FROM entries WHERE 1=1"
-    params = []
-    if args.category:
-        sql += " AND category=?"
-        params.append(args.category)
-    if args.status:
-        sql += " AND status=?"
-        params.append(args.status)
-    else:
-        sql += " AND status IN ('active','invalidated')"
-    sql += " ORDER BY hits DESC"
-    rows = conn.execute(sql, params).fetchall()
+    rows = conn.execute("SELECT id, path, hits FROM entries ORDER BY hits DESC").fetchall()
     conn.close()
-    print(f"共 {len(rows)} 条:")
-    for r in rows:
-        pin = " 📌" if r[7] else ""
-        print(f"  [{r[4]:>10}] {r[0]}  hits={r[3]}  验证={r[5]} type={r[6]}{pin}")
+    statuses = (args.status,) if args.status else ("active", "invalidated")
+    cards = [card for row_id, rel, hits in rows
+             if (card := public_card(rel, row_id, hits, 0, statuses=statuses, category=args.category))]
+    print(f"共 {len(cards)} 条:")
+    for card in cards:
+        print(f"  [{card['status']:>10}] {card['path']}  hits={card['hits']} "
+              f"验证={card['verified_at']} type={card['type']}")
     return 0
 
 def cmd_health(args):
@@ -1696,6 +2077,11 @@ def main():
     p = argparse.ArgumentParser(prog="memory_tool", description="AgentMemory 记忆库工具 v2")
     sub = p.add_subparsers(dest="cmd")
 
+    pm = sub.add_parser("migrate-identities", help="预览旧条目 ID 和沿革迁移，--apply 备份后执行")
+    pm.add_argument("--apply", action="store_true")
+    pm.add_argument("--backup-dir", help="备份父目录（默认系统临时目录）")
+    pm.set_defaults(func=cmd_migrate_identities)
+
     pa = sub.add_parser("add", help="添加记忆（支持极简降级: add \"一句话\"）")
     pa.add_argument("text", nargs="?", help="极简模式：一句话（用作正文，首句做标题）")
     pa.add_argument("--title", help="标题（缺省取正文首句）")
@@ -1707,6 +2093,7 @@ def main():
     pa.add_argument("--body")
     pa.add_argument("--secret", action="store_true", help="标记为敏感条目")
     pa.add_argument("--auto", action="store_true", help="自动模式：永不交互（自动捕获用）")
+    pa.add_argument("--operation-id", help="可重试的更正操作标识（配合 --supersedes）")
     pa.add_argument("--supersedes", help="v2.1 更正流：被本条替代的旧条目 id/path（写入后自动标 invalidated+superseded_by）")
     pa.add_argument("--scope", choices=["scope:device", "scope:global"], help="v2.2 适用范围（缺省按正文环境特征自动推断）")
     pa.add_argument("--applies", help="经验适用边界（如 \"Windows GBK 控制台\"），写入 frontmatter applies_to")
@@ -1723,6 +2110,7 @@ def main():
     pc.add_argument("--body")
     pc.add_argument("--secret", action="store_true")
     pc.add_argument("--auto", action="store_true", help="自动模式：永不交互（默认即此语义）")
+    pc.add_argument("--operation-id", help="可重试的更正操作标识（配合 --supersedes）")
     pc.add_argument("--supersedes", help="v2.1 更正流：被本条替代的旧条目 id/path（写入后自动标 invalidated+superseded_by）")
     pc.add_argument("--scope", choices=["scope:device", "scope:global"], help="v2.2 适用范围（缺省按正文环境特征自动推断）")
     pc.add_argument("--applies", help="经验适用边界（如 \"Windows GBK 控制台\"），写入 frontmatter applies_to")
@@ -1754,6 +2142,9 @@ def main():
     pu = sub.add_parser("update", help="更新")
     pu.add_argument("id")
     pu.add_argument("--hits", action="store_true")
+    secrecy = pu.add_mutually_exclusive_group()
+    secrecy.add_argument("--secret", dest="secret", action="store_true", default=None, help="设置敏感标记")
+    secrecy.add_argument("--no-secret", dest="secret", action="store_false", help="撤销敏感标记")
     pu.add_argument("--status", choices=["active", "archived", "obsolete", "invalidated"])
     pu.add_argument("--confidence", choices=["high", "medium", "low"])
     pu.add_argument("--type", choices=["fact", "belief", "preference"])
@@ -1777,7 +2168,11 @@ def main():
     if not hasattr(args, "func"):
         p.print_help()
         return 1
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
 
 if __name__ == "__main__":
     _utf8("")

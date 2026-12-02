@@ -120,6 +120,7 @@ def _daemon_add(payload):
             scope=payload.get("scope") or None,
             applies_to=payload.get("applies_to") or payload.get("applies") or "",
             supersedes=payload.get("supersedes") or None,
+            operation_id=payload.get("operation_id") or None,
             cwd=payload.get("cwd") or None,
         )
         return res["path"]
@@ -132,79 +133,18 @@ def _daemon_search(q, limit=20, synthesize=False, category=None, tag=None, devic
 
 def _daemon_get(entry_id, force=False):
     """进程内读取全文（不污染 stdout）。secret 需 force。双信号刷新读取时间。"""
-    conn = mt.get_conn(); mt.init_schema(conn)
-    row = conn.execute("SELECT path, secret, status FROM entries WHERE uid=? OR path=? LIMIT 1",
-                       (entry_id, entry_id)).fetchone()
-    if not row:
-        raise SystemExit(f"未找到: {entry_id}")
-    path, secret, status = row
-    if secret and not force:
-        raise SystemExit("敏感条目（secret），读取需确认: force=true")
-    fp = os.path.join(mt.BANK_DIR, path)
-    with open(fp, encoding="utf-8") as f:
-        text = f.read()
-    conn.execute("UPDATE entries SET hits=hits+1, last_accessed=? WHERE path=?", (mt.now_str(), path))
-    conn.commit()
-    conn.close()
-    notes = []
-    if status == "invalidated":
-        notes.append("此条目已被标记失效（invalidated）")
+    try:
+        path, meta, text = mt.read_local_entry(entry_id, force)
+    except (PermissionError, FileNotFoundError) as exc:
+        raise SystemExit(str(exc)) from exc
+    notes = ["此条目已被标记失效（invalidated）"] if meta.get("status") == "invalidated" else []
     return {"path": path, "content": text, "notes": notes}
 
 
 def _daemon_synthesize(q, hits):
-    """冷路径：基于命中条目生成综合回答（结论强制 [来源:path]，无命中禁止脑补）。
-    复用 memory_tool 的 LLM 配置与 .env key。返回回答字符串；未配置 LLM 时降级为命中列表。"""
-    if not hits:
-        return "记忆库无此记录。"
-    provider = CONFIG.get("synthesize", {}).get("llm", {})
-    env = {}
-    env_path = os.path.join(ROOT, ".env")
-    if os.path.exists(env_path):
-        for line in open(env_path, encoding="utf-8"):
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                env[k.strip()] = v.strip()
-    api_key = env.get(provider.get("env_key", "DEEPSEEK_API_KEY"), "")
-    if not api_key:
-        lines = ["（未配置 LLM key，降级为命中列表）"]
-        for it in hits:
-            lines.append(f"[{it['score']}] {it['category']}/{it['title']}  path={it['path']}")
-        return "\n".join(lines)
-    import urllib.request
-    brief = []
-    for it in hits:
-        fp = os.path.join(mt.BANK_DIR, it["path"])
-        try:
-            with open(fp, encoding="utf-8") as f:
-                body_txt = mt.parse_frontmatter(f.read())[1]
-            brief.append({"path": it["path"], "title": it["title"], "body": body_txt[:500]})
-        except OSError:
-            brief.append({"path": it["path"], "title": it["title"], "body": "(读取失败)"})
-    prompt = (
-        "你是记忆库问答助手。基于以下记忆条目回答用户问题。\n"
-        "硬性规则：\n"
-        "1) 每条结论必须附 [来源:bank/xxx.md]；\n"
-        "2) 记忆条目没有覆盖的部分，必须明确说'记忆库无此记录'，禁止脑补；\n"
-        "3) 条目相互矛盾时，并列列出双方观点并标注类型(fact/belief)。\n"
-        f"用户问题: {q}\n\n记忆条目:\n" + json.dumps(brief, ensure_ascii=False, indent=1)[:6000]
-    )
-    url = provider.get("base_url", "https://api.deepseek.com/v1").rstrip("/") + "/chat/completions"
-    payload = json.dumps({
-        "model": provider.get("model", "deepseek-chat"),
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": provider.get("max_tokens", 2000),
-        "temperature": 0.2,
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={
-        "Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data["choices"][0]["message"]["content"]
-    except Exception as e:
-        return f"synthesize 调用失败: {e}"
+    answer, _ = mt.synthesize_answer(q, hits, CONFIG.get("synthesize", {}).get("llm", {}))
+    return answer
+
 
 # ---- v2.2 每周维护线程（P3：冷路径不再依赖人记得跑） ----
 
@@ -328,7 +268,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, {"ok": True, "hits": hits})
             elif cmd == "get":
                 with _WRITE_LOCK:
-                    result = _daemon_get(payload.get("id", ""), bool(payload.get("force", False)))
+                    result = _daemon_get(payload.get("id", ""), payload.get("force", False) is True)
                 self._send(200, {"ok": True, **result})
             else:
                 self._send(400, {"error": f"unknown cmd {cmd}"})
@@ -344,12 +284,8 @@ def main():
     p.add_argument("--once-preload", action="store_true", help="启动时先重建一次 PRELOAD")
     args = p.parse_args()
 
-    if args.once_preload or not os.path.exists(mt.PRELOAD_PATH):
-        try:
-            build_preload(verbose=False)
-            print(f"PRELOAD 已生成: {mt.PRELOAD_PATH}")
-        except Exception as e:
-            print(f"PRELOAD 生成失败: {e}")
+    build_preload(verbose=False)
+    print(f"PRELOAD 已生成: {mt.PRELOAD_PATH}")
 
     if args.with_bridge:
         cfg = CONFIG.get("feishu", {})
