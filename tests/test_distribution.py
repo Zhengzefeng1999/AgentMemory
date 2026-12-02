@@ -116,7 +116,7 @@ class DistributionTest(unittest.TestCase):
             self.install(installed, agent)
             entry = self.home / rel / "memory-bank/SKILL.md"
             text = entry.read_text(encoding="utf-8")
-            self.assertIn(installed.as_posix(), text)
+            self.assertIn(installed.resolve().as_posix(), text)
             self.assertNotIn("<MEMORY_ROOT>", text)
             self.assertIn("build_preload.py", text)
         self.assertTrue((installed / "integrations/codex/memory-bank/SKILL.md").is_file())
