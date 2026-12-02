@@ -71,7 +71,7 @@ def main():
         parser.error("size must be at least 7 and repeats must be positive")
     if args.worker:
         # The parent copies only the code and owns the temporary directory.
-        if Path(__file__).resolve().parent.parent != Path.cwd() or not (Path.cwd() / ".benchmark").is_file():
+        if not Path.cwd().samefile(Path(__file__).resolve().parents[1]) or not (Path.cwd() / ".benchmark").is_file():
             parser.error("worker needs a temporary benchmark directory")
         import memory_tool
         print(json.dumps(measure(memory_tool, args.size, args.repeats)))
