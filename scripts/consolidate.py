@@ -21,6 +21,8 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 import sys
 import urllib.request
 
@@ -30,7 +32,8 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 sys.path.insert(0, SCRIPTS)
 
 from memory_tool import (  # noqa: E402
-    BANK_DIR, CATEGORY_DIRS, INBOX_DIR, INDEX_DB, _body_hash, _utf8, all_entry_files,
+    BANK_DIR, CATEGORY_DIRS, INBOX_DIR, INDEX_DB, _body_hash, _utf8, _write_markdown, all_entry_files,
+    index_file, entry_identity, refresh_existing_preload, model_sources,
     apply_usage_signals, build_frontmatter, entry_rel_path, get_conn, init_schema, is_inbox,
     load_config, now_str, parse_frontmatter, rebuild_index, title_similarity, usage_signals,
 )
@@ -175,19 +178,16 @@ def promote_inbox(entries, verbose=True):
     curated = [e for e in entries if not is_inbox(e["rel"]) and e["meta"].get("status") == "active"]
     curated_hashes = {_body_hash(c["body"]): c["rel"] for c in curated if c.get("body", "").strip()}
     stats = {"promoted": 0, "duplicate": 0, "conflict": 0}
-    if not os.path.isdir(INBOX_DIR):
-        return stats
     for e in [x for x in entries if is_inbox(x["rel"])]:
         if e["meta"].get("status") != "active":
             continue
-        meta, body = e["meta"], e["body"]
+        meta, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
         bh = _body_hash(body) if body.strip() else ""
         dup = curated_hashes.get(bh) if bh else None
         if dup:
             if dup not in (meta.get("conflicts") or []):
                 meta["conflicts"] = list(meta.get("conflicts") or []) + [dup]
-                with open(e["path"], "w", encoding="utf-8") as f:
-                    f.write(build_frontmatter(meta, body))
+                _write_markdown(e["path"], meta, body)
             stats["duplicate"] += 1
             if verbose:
                 print(f"  [inbox 正文重复] {e['rel']} == {dup}（未提级）")
@@ -201,8 +201,7 @@ def promote_inbox(entries, verbose=True):
             # 不静默并库，也不提级：记进 conflicts，等人工/LLM 裁决（ADR-0001/0006）
             if near not in (meta.get("conflicts") or []):
                 meta["conflicts"] = list(meta.get("conflicts") or []) + [near]
-                with open(e["path"], "w", encoding="utf-8") as f:
-                    f.write(build_frontmatter(meta, body))
+                _write_markdown(e["path"], meta, body)
             stats["conflict"] += 1
             if verbose:
                 print(f"  [inbox 留观] {e['rel']} ≈ {near}（近同名，未提级）")
@@ -214,28 +213,34 @@ def promote_inbox(entries, verbose=True):
         if os.path.exists(dst):
             stats["duplicate"] += 1
             continue
-        meta.pop("stage", None)
-        meta["updated_at"] = now_str()
-        with open(e["path"], "w", encoding="utf-8") as f:
-            f.write(build_frontmatter(meta, body))
-        os.replace(e["path"], dst)
-        new_rel = entry_rel_path(dst)
-        # 迁移索引中的 uid/path，确保后续 rebuild_index 保留 inbox 期间累计的 hits/last_accessed
-        try:
-            conn = get_conn()
+        with closing(get_conn()) as conn:
             init_schema(conn)
-            new_uid = new_rel.replace("/", "__").replace(".md", "")
-            conn.execute("UPDATE entries SET uid=?, path=? WHERE path=?", (new_uid, new_rel, e["rel"]))
+            conn.execute("BEGIN IMMEDIATE")
+            if not os.path.exists(e["path"]) or os.path.exists(dst):
+                continue
+            current, current_body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
+            if current != meta or current_body != body:
+                continue
+            meta["entry_id"] = entry_identity(meta, e["rel"])
+            aliases = list(meta.get("path_aliases") or [])
+            if e["rel"] not in aliases:
+                aliases.append(e["rel"])
+            meta["path_aliases"] = aliases
+            meta.pop("stage", None)
+            meta["updated_at"] = now_str()
+            _write_markdown(e["path"], meta, body)
+            os.replace(e["path"], dst)
+            new_rel = entry_rel_path(dst)
+            index_file(conn, dst, meta, body)
             conn.commit()
-            conn.close()
-        except sqlite3.Error:
-            pass
         curated.append({"path": dst, "rel": new_rel, "meta": meta, "body": body})
         if bh:
             curated_hashes[bh] = new_rel
         stats["promoted"] += 1
         if verbose:
             print(f"  [inbox→提级] {e['rel']} → {sub}/")
+    if stats["promoted"]:
+        refresh_existing_preload()
     if verbose and any(stats.values()):
         print(f"  收件箱: 提级 {stats['promoted']} / 近同名留观 {stats['conflict']} / 重复跳过 {stats['duplicate']}")
     return stats
@@ -309,8 +314,11 @@ def apply_decay(cold, verbose=True):
             if verbose:
                 print(f"  [降级] {e['rel']} {cur}→{nxt} （{c['updated_ago']}天未更新 / 读取{c['read_ago']}）")
         meta["updated_at"] = now_str()
-        with open(e["path"], "w", encoding="utf-8") as f:
-            f.write(build_frontmatter(meta, body))
+        stored, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
+        for field in ("confidence", "status", "updated_at"):
+            if field in meta:
+                stored[field] = meta[field]
+        _write_markdown(e["path"], stored, body)
     return archived
 
 
@@ -409,12 +417,14 @@ def run_auto(verbose=True):
         meta, body = e["meta"], e["body"]
         meta["status"] = "archived"
         meta["updated_at"] = now_str()
-        with open(e["path"], "w", encoding="utf-8") as f:
-            f.write(build_frontmatter(meta, body))
+        stored, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
+        stored.update(status="archived", updated_at=meta["updated_at"])
+        _write_markdown(e["path"], stored, body)
         archived_old += 1
 
     inbox_stats = promote_inbox(entries, verbose)
     rebuild_index(verbose=False)
+    refresh_existing_preload()
 
     # 衰减/归档/提级全部落盘后再做重复检测与模式统计，保证 CONFLICTS.md 与 CANDIDATES.md 反映最新真相
     entries = collect_entries()
@@ -461,13 +471,15 @@ def run_security_rescan(verbose=True):
         if blocked or marked:
             meta["secret"] = True
             meta["updated_at"] = now_str()
-            with open(e["path"], "w", encoding="utf-8") as f:
-                f.write(build_frontmatter(meta, e["body"]))
+            stored, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
+            stored.update(secret=True, updated_at=meta["updated_at"])
+            _write_markdown(e["path"], stored, body)
             changed += 1
             if verbose:
                 print(f"  [补扫→secret] {e['rel']}  {reason or marked}")
     if changed:
         rebuild_index(verbose=False)
+        refresh_existing_preload()
     if verbose:
         print(f"  敏感补扫：{changed} 条新标 secret")
     return changed
@@ -523,12 +535,9 @@ def run_llm():
     if not api_key or api_key.startswith("sk-在这里"):
         print("  ⚠️ 未配置 LLM key（.env 的 DEEPSEEK_API_KEY），跳过 LLM 相关步骤")
         return
-    entries = collect_entries()
-    window_days = int(cons_cfg.get("llm_window_days", 7))
-    recent = collect_recent(entries, window_days)
-    skipped = sum(1 for e in entries if e["meta"].get("secret"))
-    if skipped:
-        print(f"  [安全] 已跳过 {skipped} 条 secret 条目（不发送给 LLM）")
+    refs = ({"path": entry_rel_path(fp)} for fp in all_entry_files())
+    entries = ({"meta": meta, "body": body} for _, meta, body in model_sources(refs))
+    recent = collect_recent(entries, int(cons_cfg.get("llm_window_days", 7)))
     if len(recent) < 3:
         print("  条目太少，跳过 LLM 提炼")
         return
@@ -609,9 +618,14 @@ def gen_drafts(api_key, base_url, model, verbose=True):
         draft_path = os.path.join(draft_dir, "SKILL.md")
         if os.path.exists(draft_path):
             continue  # 已有草稿
-        brief = [{"title": e["meta"].get("title", ""), "body": e["body"][:400]} for e in related[:5]]
+        refs = ({"path": e["rel"]} for e in related)
+        brief = [{"title": meta.get("title", ""), "body": body[:400]}
+                 for _, meta, body in model_sources(refs)
+                 if meta.get("category") == "patterns" and tag in (meta.get("tags") or [])][:5]
+        if not brief:
+            continue
         prompt = (
-            f"基于以下 {len(related)} 条模式记忆，为模式「{tag}」生成一份 SKILL.md 草稿。\n"
+            f"基于以下 {len(brief)} 条模式记忆，为模式「{tag}」生成一份 SKILL.md 草稿。\n"
             "结构要求：## When to Use（何时使用）、## Procedure（步骤，编号列表）、## Pitfalls（常见坑）、## Verification（验证方法）。\n"
             "用中文。只输出 SKILL.md 正文，不要额外解释。\n\n"
             + json.dumps(brief, ensure_ascii=False, indent=1)[:4000]
@@ -647,26 +661,15 @@ def run_report():
 
 
 def refresh_summary(offline=True, verbose=True):
-    """刷新常驻蒸馏摘要 PRELOAD_SUMMARY.md（借鉴 Codex 的 memory_summary.md）。
-
-    - `--mode llm`：走 LLM 归并重写（冷路径，一次调用）
-    - `--mode auto`：仅在摘要缺失时用规则版补一份，保证会话启动永远有东西可注入；
-      已有摘要不动（规则版质量不如 LLM 版，不该每周用规则覆盖掉）
-    """
-    summ_path = os.path.join(ROOT, "PRELOAD_SUMMARY.md")
-    if offline and os.path.exists(summ_path):
-        if verbose:
-            print("  摘要: 已存在，规则模式跳过（用 --mode llm 重写）")
-        return None
-    try:
-        import build_summary
-    except ImportError as exc:
-        print(f"  ⚠️ 摘要模块不可用: {exc}")
-        return None
-    text = build_summary.build_summary(verbose=verbose, offline=offline)
-    if not text:
-        return None
-    build_summary.write_summary(text)
+    """Refresh the local summary only from currently eligible evidence."""
+    import build_summary
+    summ_path = os.path.join(os.path.dirname(os.path.abspath(BANK_DIR)), "PRELOAD_SUMMARY.md")
+    if offline:
+        return build_summary.ensure_current_summary(summ_path)
+    text = build_summary.build_summary(verbose=verbose, offline=False, path=summ_path)
+    if text is None:
+        return summ_path
+    build_summary.write_summary(text, summ_path)
     if verbose:
         print(f"  摘要已写入: {summ_path}")
     return summ_path

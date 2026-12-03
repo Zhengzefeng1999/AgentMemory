@@ -23,7 +23,7 @@ sys.path.insert(0, SCRIPTS)
 from memory_tool import (  # noqa: E402
     BANK_DIR, PRELOAD_PATH, _utf8, all_entry_files, apply_usage_signals, entry_rel_path, is_inbox,
     get_device_name, load_config, parse_frontmatter, rebuild_index, usage_signals,
-    _is_foreign_device,
+    _is_foreign_device, read_entry_snapshot,
 )
 
 MAX_LINES = 200
@@ -50,23 +50,29 @@ def _entry_weight(meta, days_old):
     return pin + conf + fresh + hits
 
 
-def build_preload(verbose=True):
+def build_preload(verbose=True, path=None):
+    from build_summary import ensure_current_summary, publication_lock
+    path = path or PRELOAD_PATH
+    ensure_current_summary(os.path.join(os.path.dirname(path), "PRELOAD_SUMMARY.md"))
+    with publication_lock(path):
+        return _build_preload(path, verbose)
+
+
+def _build_preload(path, verbose):
     entries = []
     today = datetime.date.today()
     # 使用信号（hits/last_accessed）只在索引里，必须从这里读，不能信 frontmatter。
     signals = usage_signals(refresh=True)
     for fp in all_entry_files():
-        try:
-            with open(fp, encoding="utf-8") as f:
-                text = f.read()
-        except OSError:
+        rel = entry_rel_path(fp)
+        snapshot = read_entry_snapshot(rel)
+        if not snapshot:
             continue
-        meta, body = parse_frontmatter(text)
+        meta, body, _ = snapshot
         if meta.get("status") != "active":
             continue
         if meta.get("secret"):
             continue  # secret 条目绝不进预热（ADR-0002）
-        rel = entry_rel_path(fp)
         apply_usage_signals(meta, rel, signals)
         if is_inbox(rel):
             continue   # 收件箱条目是未消化的原始捕获，不进常驻注入（仍可 search）
@@ -174,10 +180,10 @@ def build_preload(verbose=True):
 
     # newline="\n"：Windows 默认把 \n 翻成 \r\n，凭空多出 len(lines) 字节，
     # 让真实文件比 _size() 估算更大（预算失效）且 git diff 变脏。
-    with open(PRELOAD_PATH, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
+    from build_summary import atomic_write
+    atomic_write(path, "\n".join(lines) + "\n")
     if verbose:
-        print(f"PRELOAD 已生成: {PRELOAD_PATH} ({len(selected)} 条, {len(lines)} 行, {_size(lines)} B)")
+        print(f"PRELOAD 已生成: {path} ({len(selected)} 条, {len(lines)} 行, {_size(lines)} B)")
         if dropped:
             print(f"  预算内挤掉 {dropped} 条最旧的动态条目（仍可 search 检索）")
     return len(lines)

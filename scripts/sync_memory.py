@@ -29,7 +29,8 @@ AgentMemory 多设备安全同步脚本
 import argparse
 import datetime
 import os
-import socket
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 
@@ -49,7 +50,8 @@ def run_git(args, check=True, capture=True):
     """
     cmd = ["git", "-C", BANK_DIR] + args
     result = subprocess.run(
-        cmd, capture_output=capture, text=True, encoding="utf-8", errors="replace"
+        cmd, capture_output=capture, text=True, encoding="utf-8", errors="replace",
+        env=dict(os.environ, LC_ALL="C")
     )
     out = (result.stdout or "") + (result.stderr or "")
     if check and result.returncode != 0:
@@ -60,15 +62,22 @@ def run_git(args, check=True, capture=True):
 
 def device_name():
     """生成设备标识: 优先读取 config.json 的 device.name（避免 Windows 默认 Administrator），缺省退回主机名。"""
-    try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import memory_tool as mt
-        name = mt.get_device_name()
-        if name and name != "unknown":
-            return name
-    except Exception:
-        pass
-    return socket.gethostname() or "device"
+    import memory_tool
+    return memory_tool.get_device_name()
+
+
+def reconcile_index():
+    """Refresh the local derived data even when retrying an already completed pull."""
+    import memory_tool as mt
+    _, head = run_git(["rev-parse", "HEAD"])
+    if mt._probe_confined():
+        raise RuntimeError("索引为只读，无法写入")
+    count = mt.rebuild_index(verbose=False, strict=True)
+    mt.refresh_existing_preload()
+    with closing(mt.get_conn()) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT OR REPLACE INTO sync_state VALUES ('indexed_head', ?)", (head.strip(),))
+    print(f"   索引已对账：{count} 条，提交 {head.strip()[:12]}")
 
 
 def pull_summary(out):
@@ -105,22 +114,33 @@ def sync_pull(label="①"):
     # 真正的合并冲突
     if "conflict" in low or "<<<<<<<" in out:
         print("⚠️ 检测到合并冲突! 请人工解决后重试:")
-        print("   cd D:/AgentMemory/bank")
+        print(f"   仓库: {os.path.abspath(BANK_DIR)}")
         print("   git status          # 查看冲突文件")
         print("   # 手动编辑冲突文件, 保留两边内容, 删除冲突标记")
-        print("   git add <文件> && git commit && git push")
+        print("   解决冲突后 git add <文件>，再 git rebase --continue")
         sys.exit(2)
     print(f"⚠️ 拉取失败(网络/认证/未配置远程?)。详情:\n{out.strip() or '(无输出)'}")
-    print("   - 首次使用且远程为空: 可忽略, 继续执行推送")
-    print("   - 未配置远程: 先执行 git -C bank remote add origin <URL>")
+    print("   - 未配置远程时，请先为 bank/ 配置 origin")
     return "fail"
 
 
 def sync_commit(message=None):
     print("② 提交本地新增记忆...")
-    rc, _ = run_git(["add", "-A"], check=False)
-    # 检查是否有变更
-    rc2, status = run_git(["status", "--porcelain"], check=False)
+    # Filter the NUL-delimited list before staging: an ignored path named explicitly
+    # in an add pathspec can make Git fail, even when the pathspec excludes that file.
+    _, changed = run_git(["ls-files", "-z", "--modified", "--deleted", "--others", "--exclude-standard"])
+    paths = sorted({path for path in changed.split("\0") if path and
+                    path != "INDEX.db" and not path.startswith("INDEX.db-")})
+    if paths:
+        result = subprocess.run(["git", "-C", BANK_DIR, "--literal-pathspecs", "add", "-A",
+                                 "--pathspec-from-file=-", "--pathspec-file-nul"],
+                                input=("\0".join(paths) + "\0").encode("utf-8"))
+        if result.returncode:
+            sys.exit(result.returncode)
+    _, staged = run_git(["diff", "--cached", "--name-only", "-z"])
+    if any(path == "INDEX.db" or path.startswith("INDEX.db-") for path in staged.split("\0")):
+        sys.exit("本机索引已暂存，请移出暂存区后重试。")
+    status = staged
     if not status.strip():
         print("   本地无变更, 无需提交。")
         return False
@@ -176,37 +196,44 @@ def main():
     parser.add_argument("cmd", nargs="?", default="full", choices=["full", "pull", "push", "status"])
     args = parser.parse_args()
 
+    _, top = run_git(["rev-parse", "--show-toplevel"])
+    if not os.path.samefile(top.strip(), BANK_DIR):
+        parser.exit(1, "bank/ 需要自己的 Git 仓库。请先配置记忆仓库及其 origin。\n")
     if args.cmd == "status":
         cmd_status()
-        return
+        return 0
 
-    if args.cmd == "pull":
+    if args.cmd in ("pull", "full"):
         state = sync_pull()
-        if state == "dirty":
-            print("   本地有未提交变更, Git 拒绝 pull --rebase(不会丢数据)。")
-            print("   建议直接运行完整同步: python D:/AgentMemory/scripts/sync_memory.py")
-            print("   (会先提交本地变更, 再拉取合并, 最后推送)")
-        print(f"\n✓ 完成 [{device_name()}]")
-        return
-
-    if args.cmd == "full":
-        state = sync_pull()
-        committed = False
-        if state == "dirty":
-            print("   本地有未提交变更, Git 拒绝 pull --rebase。改为: 先提交本地变更, 再拉取。")
-            committed = sync_commit()
-            state = sync_pull(label="①′")
-            if state == "dirty":
-                print("❌ 提交后仍被拒绝, 请人工检查: git -C bank status")
-                sys.exit(1)
-        if not committed:
+        if state == "dirty" and args.cmd == "full":
             sync_commit()
-        sync_push()
-    elif args.cmd == "push":
+            state = sync_pull(label="①′")
+        if state != "ok":
+            if state == "dirty":
+                print("本地有未提交变更，请先提交，或运行 full。")
+            if args.cmd == "full" and state == "fail":
+                # Only bootstrap a remote that is reachable and genuinely has no refs.
+                rc, refs = run_git(["ls-remote", "origin"], check=False)
+                if rc == 0 and not refs.strip():
+                    sync_commit()
+                    sync_push()
+                    return refresh_after_sync()
+            return 1
+    if args.cmd in ("full", "push"):
         sync_commit()
         sync_push()
-    print(f"\n✓ 完成 [{device_name()}]")
+    return refresh_after_sync()
+
+
+def refresh_after_sync():
+    try:
+        reconcile_index()
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        print(f"Git 已同步，本地索引或预热仍待刷新：{exc}。可重试 pull。")
+        return 1
+    print(f"✓ 完成 [{device_name()}]")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

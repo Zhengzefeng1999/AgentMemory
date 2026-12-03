@@ -88,6 +88,9 @@ def main():
         mt.INDEX_DB = os.path.join(bank, "INDEX.db")
         mt.INBOX_DIR = os.path.join(bank, mt.INBOX_SUB)
         C.BANK_DIR = bank
+        C.INBOX_DIR = mt.INBOX_DIR
+        BP.BANK_DIR = bank
+        mt.CONFIG_PATH = os.path.join(tmp, "config.json")
         BP.PRELOAD_PATH = os.path.join(tmp, "PRELOAD.md")
         BS.SUMMARY_PATH = os.path.join(tmp, "PRELOAD_SUMMARY.md")
 
@@ -103,7 +106,7 @@ def main():
         # 索引 + 模拟「被检索过 7 次」：只更新索引，不回写 frontmatter
         mt.rebuild_index(verbose=False)
         conn = mt.get_conn()
-        conn.execute("UPDATE entries SET hits=7, last_accessed=? WHERE path=?",
+        conn.execute("UPDATE entries SET hits=7, opened=7, last_opened=? WHERE path=?",
                      (datetime.date.today().isoformat() + " 10:00:00",
                       "knowledge/20260101-000000-001-hot.md"))
         conn.commit()

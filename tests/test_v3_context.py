@@ -139,7 +139,7 @@ check("更正流: 新条目已写入", bool(new_rel), out)
 if new_rel:
     m_old = read_meta(old_rel)
     check("更正流: 旧条目 status=invalidated", m_old.get("status") == "invalidated", str(m_old.get("status")))
-    check("更正流: 旧条目 superseded_by 指向新条目", m_old.get("superseded_by") == new_rel,
+    check("更正流: 旧条目 superseded_by 指向新条目", m_old.get("superseded_by") == read_meta(new_rel)["entry_id"],
           f"{m_old.get('superseded_by')} != {new_rel}")
     m_new = read_meta(new_rel)
     raw_tags = m_new.get("tags", [])

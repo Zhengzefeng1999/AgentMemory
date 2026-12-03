@@ -5,7 +5,7 @@ description: AgentMemory 持久记忆银行 v2 —— 本机所有 Agent 共用�
 
 # memory-bank
 
-AgentMemory 持久记忆银行 v2 — 跨会话、跨 Agent 的记忆库（pi / Claude Code / CodeBuddy 共用同一套）。
+AgentMemory 持久记忆银行 v2 — 跨会话、跨 Agent 的记忆库（pi、Claude Code、CodeBuddy、Codex、DSH 和 Antigravity 共用同一套）。
 
 ## 何时使用
 
@@ -27,10 +27,10 @@ python -c "import json,urllib.request as u; d=json.dumps({'cmd':'add','body':'..
 python -c "import json,urllib.request as u; d=json.dumps({'cmd':'search','query':'关键词'}).encode(); print(u.urlopen(u.Request('http://127.0.0.1:8123/memory',d,{'Content-Type':'application/json'})).read().decode())"
 
 # CLI 方式（离线兜底，同一套语义）
-python <MEMORY_ROOT>/scripts/memory_tool.py <命令> [参数]
+python "<MEMORY_ROOT>/scripts/memory_tool.py" <命令> [参数]
 ```
 
-启动 daemon：`python <MEMORY_ROOT>/scripts/daemon.py`（可选 `--with-bridge` 启用飞书桥）。
+启动 daemon：`python "<MEMORY_ROOT>/scripts/daemon.py"`（可选 `--with-bridge` 启用飞书桥）。
 
 ## 常用命令（v2）
 
@@ -67,10 +67,12 @@ python <MEMORY_ROOT>/scripts/memory_tool.py <命令> [参数]
 ## 会话启动：PRELOAD 预热
 
 ```bash
-# 启动时先读预热索引（≤200 行：pinned 常驻 + 近 7 天；全文按需 get）
-python <MEMORY_ROOT>/scripts/build_preload.py
-# 然后读取 <MEMORY_ROOT>/PRELOAD.md
+# 每次启动先按当前正本刷新预热并验证摘要
+python "<MEMORY_ROOT>/scripts/build_preload.py"
+# 成功后读取 <MEMORY_ROOT>/PRELOAD.md 和经验证的 <MEMORY_ROOT>/PRELOAD_SUMMARY.md
 ```
+
+如果刷新失败，跳过本次预热和摘要注入。
 
 预热规则：pinned 常驻层永不被挤出；secret 条目永不进 PRELOAD（ADR-0002）。
 
@@ -83,8 +85,8 @@ python <MEMORY_ROOT>/scripts/build_preload.py
 
 ## 维护
 
-- 每周整理：`python <MEMORY_ROOT>/scripts/consolidate.py --mode auto`（规则：双信号衰减/去重/模式统计，零成本）
-- 可选增强：`python <MEMORY_ROOT>/scripts/consolidate.py --mode llm`（LLM 提炼 + 语义冲突 → CONFLICTS.md 待你决策 + 类型复查 + **CANDIDATES → candidates/ SKILL.md 草稿**；需 `.env` 配 `DEEPSEEK_API_KEY`）
+- 每周整理：`python "<MEMORY_ROOT>/scripts/consolidate.py" --mode auto`（规则：双信号衰减/去重/模式统计，零成本）
+- 可选增强：`python "<MEMORY_ROOT>/scripts/consolidate.py" --mode llm`（LLM 提炼 + 语义冲突 → CONFLICTS.md 待你决策 + 类型复查 + **CANDIDATES → candidates/ SKILL.md 草稿**；需 `.env` 配 `DEEPSEEK_API_KEY`）
 - 冲突卡在 `bank/CONFLICTS.md`，**由用户拍板**（系统只给依据不给判决）
 - SKILL 草稿在 `bank/candidates/<name>/SKILL.md`，审阅后可启用
 

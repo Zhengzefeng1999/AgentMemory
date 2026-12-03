@@ -1,0 +1,62 @@
+name: AgentMemory verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  source:
+    name: Source install and regression tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check versioned distribution files
+        shell: python
+        run: |
+          import pathlib, subprocess
+          root = pathlib.Path.cwd()
+          files = set((root / "template-files.txt").read_text().splitlines())
+          tracked = set(subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0"))
+          missing = {f for f in tracked if f.startswith(("scripts/", "tests/", "docs/", "hooks/"))} - files
+          if missing or (files - tracked):
+              raise SystemExit(f"Missing from manifest: {missing}; missing from Git: {files - tracked}")
+      - name: Initialize from a clean checkout
+        run: |
+          python scripts/memory_tool.py health
+          python scripts/install.py --agent none
+      - name: Isolated source regressions
+        run: python scripts/run_tests.py --exclude test_distribution.py
+
+  package:
+    name: ZIP install and retrieval baseline (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build and exercise the ZIP in a temporary home
+        run: python tests/test_distribution.py
+      - name: Build distributable archive
+        run: python scripts/package_template.py --out release
+      - name: Record synthetic retrieval baseline
+        run: |
+          python scripts/benchmark_search.py --size 64 > release/baseline-64.json
+          python scripts/benchmark_search.py --size 512 > release/baseline-512.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentMemory-${{ matrix.os }}
+          path: release

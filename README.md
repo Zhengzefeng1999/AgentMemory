@@ -128,6 +128,8 @@ AgentMemory\
 
 ## 快速开始
 
+首次安装可运行 `python scripts/install.py --agent none`。完整隔离回归入口为 `python scripts/run_tests.py`。
+
 ```bash
 # 健康状态
 python scripts/memory_tool.py health
@@ -195,6 +197,8 @@ python scripts/memory_tool.py consolidate --mode llm
 - `bank/` 是 git 仓库：可回滚、可 clone、可局域网共享
 - 迁移：整个目录复制到新机器 → `python scripts/build_index.py` 重建索引
 - 分发：`python scripts/package_template.py` 生成不含个人记忆的模板 zip
+
+有关跨版本升级、使用统计和回退，请参阅[记忆库升级与验证](docs/lifecycle-upgrade.md)。
 
 ## 恢复指南
 
