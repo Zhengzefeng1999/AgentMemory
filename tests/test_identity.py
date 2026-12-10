@@ -130,7 +130,8 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(len(mt.all_entry_files()), 2)
 
     def test_promotion_across_devices_preserves_each_devices_usage_and_references(self):
-        old = self.create(stage="curated")
+        # An inbox-only correction is still eligible for local staging and later promotion.
+        old = self.create()
         new = self.create("Corrected assertion", "successor", supersedes=old, operation_id="test")
         eid = self.snapshot(new)["entry_id"]
         mt.record_opened(new)
@@ -147,6 +148,7 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(mt.entry_rel_path(mt._resolve_entry_path(mt._legacy_uid(new))), next_path)
         self.assertEqual(self.query("SELECT opened FROM entries WHERE entry_id=?", (eid,)), [(1,)])
         (second / new).unlink()
+        (second / next_path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.bank / next_path, second / next_path)
         with self.use_bank(second):
             mt.rebuild_index(False, strict=True)
@@ -155,6 +157,43 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(mt.entry_rel_path(mt._resolve_entry_path(self.snapshot(old)["superseded_by"])), next_path)
             self.assertEqual(self.create("Corrected assertion", "successor", supersedes=old,
                                          operation_id="test"), next_path)
+
+    def test_shared_correction_retry_promotes_legacy_successor(self):
+        old = self.create(stage="curated")
+        corrected = "Corrected assertion"
+        new = self.create(corrected, "successor", supersedes=old)
+        self.assertFalse(mt.is_inbox(new))
+        new_meta = self.snapshot(new)
+        # Simulate a successor written to inbox by the previous implementation.
+        previous = f"inbox/{Path(new).name}"
+        (self.bank / previous).parent.mkdir(exist_ok=True)
+        (self.bank / new).rename(self.bank / previous)
+        mt.rebuild_index(False, strict=True)
+        mt.record_opened(previous)
+        retry = self.create(corrected, "successor", supersedes=old)
+        self.assertEqual(retry, new)
+        self.assertEqual(self.snapshot(retry)["entry_id"], new_meta["entry_id"])
+        self.assertEqual(self.snapshot(old)["superseded_by"], new_meta["entry_id"])
+        self.assertEqual(mt.entry_rel_path(mt._resolve_entry_path(previous)), retry)
+        self.assertEqual(self.query("SELECT opened FROM entries WHERE path=?", (retry,)), [(1,)])
+
+    def test_consolidate_repairs_legacy_chain_through_an_invalidated_inbox_entry(self):
+        old = self.create(stage="curated")
+        intermediate = self.create("Intermediate assertion", "intermediate", supersedes=old)
+        newest = self.create("Latest assessment", "assessment", supersedes=intermediate)
+        inbox = self.bank / "inbox"
+        inbox.mkdir(exist_ok=True)
+        for rel in (intermediate, newest):
+            (self.bank / rel).rename(inbox / Path(rel).name)
+        mt.rebuild_index(False, strict=True)
+        stats = consolidate.run_auto(verbose=False)
+        self.assertEqual(stats["inbox_promoted"], 2)
+        self.assertEqual(self.snapshot(intermediate)["status"], "invalidated")
+        self.assertEqual(mt.entry_rel_path(mt._resolve_entry_path(self.snapshot(old)["superseded_by"])),
+                         intermediate)
+        self.assertEqual(mt.entry_rel_path(mt._resolve_entry_path(self.snapshot(intermediate)["superseded_by"])),
+                         newest)
+        self.assertEqual(consolidate.run_auto(verbose=False)["inbox_promoted"], 0)
 
     def test_migration_preview_backup_and_idempotent_apply(self):
         a, b = self.bank / "knowledge" / "old.md", self.bank / "knowledge" / "successor.md"

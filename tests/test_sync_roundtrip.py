@@ -28,7 +28,7 @@ class SyncTest(unittest.TestCase):
             self.git(device, "clone", str(self.remote), "bank")
             self.git(device / "bank", "config", "user.name", "Memory Test")
             self.git(device / "bank", "config", "user.email", "test@example.invalid")
-        (self.a / "bank/.gitignore").write_text("INDEX.db*\n", encoding="utf8")
+        (self.a / "bank/.gitignore").write_text("INDEX.db*\ninbox/\n", encoding="utf8")
 
     def command(self, cwd, args, ok=True):
         env = dict(os.environ, PYTHONUTF8="1", AGENTMEMORY_DAEMON_URL="http://127.0.0.1:1/memory",
@@ -39,7 +39,7 @@ class SyncTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         else:
             self.assertNotEqual(r.returncode, 0, r.stdout)
-        return r.stdout
+        return r.stdout if ok else r.stdout + r.stderr
 
     def git(self, cwd, *args):
         return self.command(cwd, ["git", *args])
@@ -47,9 +47,14 @@ class SyncTest(unittest.TestCase):
     def sync(self, device, mode, ok=True):
         return self.command(device, [sys.executable, "scripts/sync_memory.py", mode], ok)
 
-    def search(self, word):
-        out = self.command(self.b, [sys.executable, "scripts/memory_tool.py", "search", word, "--json"])
-        return json.loads(out)
+    def cli(self, device, *args):
+        return self.command(device, [sys.executable, "scripts/memory_tool.py", *args])
+
+    def search(self, word, device=None):
+        return json.loads(self.cli(device or self.b, "search", word, "--json"))
+
+    def remote_head(self):
+        return self.git(self.root, "--git-dir", str(self.remote), "rev-parse", "main").strip()
 
     def test_pull_reconciles_and_retries(self):
         directory = self.a / "bank/knowledge"
@@ -101,6 +106,94 @@ class SyncTest(unittest.TestCase):
         self.assertIn("knowledge/note.md", self.git(self.b / "bank", "diff", "--diff-filter=U", "--name-only"))
         self.assertEqual(self.git(self.root, "--git-dir", str(self.remote), "rev-parse", "main").strip(),
                          upstream.strip())
+
+    def test_corrected_shared_entry_and_reference_arrive_together(self):
+        directory = self.a / "bank/knowledge"
+        directory.mkdir()
+        (directory / "original.md").write_text(
+            "---\ntitle: Azure\ncategory: knowledge\nstatus: active\nupdated_at: 2000-01-01\n"
+            "confidence: medium\n---\nOriginal synthetic reading\n", encoding="utf8")
+        self.sync(self.a, "full")
+        self.sync(self.b, "pull")
+        original = self.search("Azure")[0]["path"]
+        self.command(self.a, [sys.executable, "-c", """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "scripts")
+import consolidate
+import memory_tool
+
+old = sys.argv[1]
+decay = consolidate.apply_decay
+def finish_correction(candidates, verbose):
+    assert any(candidate["entry"]["rel"] == old for candidate in candidates)
+    memory_tool.capture_entry("New synthetic reading", title="Saffron", category="knowledge",
+                              supersedes=old)
+    return decay(candidates, verbose)
+
+with patch.object(consolidate, "apply_decay", side_effect=finish_correction):
+    consolidate.run_auto(verbose=False)
+""", original])
+        self.sync(self.a, "full")
+        self.sync(self.b, "pull")
+        self.assertEqual(self.search("Azure"), [])
+        successor, = self.search("Saffron")
+        snapshot = self.cli(self.b, "get", original)
+        successor_id = next(line.split(": ", 1)[1] for line in snapshot.splitlines()
+                            if line.startswith("superseded_by: "))
+        self.assertEqual(self.cli(self.b, "get", successor_id),
+                         self.cli(self.b, "get", successor["path"]))
+        self.cli(self.a, "capture", "--title", "Unreviewed", "--body", "An unrelated draft")
+        self.sync(self.a, "push")
+        self.sync(self.b, "pull")
+        self.assertEqual(self.search("Unreviewed"), [])
+
+    def test_mutating_sync_requires_main(self):
+        self.sync(self.a, "full")
+        upstream = self.remote_head()
+        bank = self.a / "bank"
+        self.git(bank, "switch", "-c", "device-work")
+        self.cli(self.a, "capture", "--title", "Offbranch", "--body", "Branch fixture",
+                 "--category", "knowledge", "--stage", "curated")
+        for action in ("pull", "full", "push"):
+            self.assertIn("refs/heads/device-work", self.sync(self.a, action, ok=False))
+        self.assertEqual(self.git(bank, "rev-parse", "HEAD").strip(), upstream)
+        self.assertIn("?? knowledge/", self.git(bank, "status", "--porcelain"))
+        self.git(bank, "switch", "--detach")
+        self.assertIn("detached HEAD", self.sync(self.a, "push", ok=False))
+        self.assertEqual(self.remote_head(), upstream)
+
+    def test_incomplete_or_unreadable_publication_cannot_reach_remote(self):
+        self.cli(self.a, "capture", "--title", "Seed", "--body", "Original synthetic record",
+                 "--category", "knowledge", "--stage", "curated")
+        self.sync(self.a, "full")
+        original = self.search("Seed", self.a)[0]["path"]
+        original_file = self.a / "bank" / original
+        before = original_file.read_bytes()
+        upstream = self.remote_head()
+        self.cli(self.a, "capture", "--title", "Replacement", "--body", "Revised synthetic record",
+                 "--category", "knowledge", "--supersedes", original)
+        successor = self.search("Replacement", self.a)[0]["path"]
+        successor_file = self.a / "bank" / successor
+        inbox = self.a / "bank/inbox" / successor_file.name
+        inbox.parent.mkdir(exist_ok=True)
+        successor_file.rename(inbox)
+        self.assertIn("更正后继未随条目发布", self.sync(self.a, "full", ok=False))
+        self.assertEqual(self.remote_head(), upstream)
+        inbox.rename(successor_file)
+        corrected = original_file.read_bytes()
+        original_file.write_bytes(before)
+        self.assertIn("更正未完成", self.sync(self.a, "push", ok=False))
+        self.assertEqual(self.remote_head(), upstream)
+        original_file.write_bytes(corrected)
+        bad = self.a / "bank/knowledge/bad.md"
+        bad.write_bytes(bytes([255]))
+        self.assertIn("UTF-8", self.sync(self.a, "push", ok=False))
+        self.assertEqual(self.remote_head(), upstream)
+        bad.unlink()
+        self.sync(self.a, "full")
+        self.sync(self.b, "pull")
+        self.assertEqual(len(self.search("Replacement")), 1)
 
 
 if __name__ == "__main__":

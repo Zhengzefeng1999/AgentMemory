@@ -917,6 +917,35 @@ def record_opened(rel):
         conn.commit()
 
 
+def _entry_sub(meta, *, curated=False):
+    if not curated and meta.get("stage") == INBOX_SUB:
+        return INBOX_SUB
+    return CATEGORY_DIRS.get(meta["category"], ("lessons/patterns", "模式"))[0]
+
+
+def _move_inbox_to_curated(conn, rel, meta, body):
+    """Move an entry under the writer lock, retaining the old path as an alias."""
+    source = Path(BANK_DIR, rel)
+    category = normalize_category(meta.get("category"), rel)
+    target = Path(BANK_DIR, _entry_sub({"category": category}, curated=True), source.name)
+    if target.exists():
+        raise FileExistsError(f"提级目标已存在: {entry_rel_path(target)}")
+    meta["entry_id"] = entry_identity(meta, rel)
+    aliases = list(meta.get("path_aliases") or [])
+    if rel not in aliases:
+        aliases.append(rel)
+    meta["path_aliases"] = aliases
+    meta.pop("stage", None)
+    meta["updated_at"] = now_str()
+    # Persist the original identity before changing the path. Recovery can recognize
+    # a moved file even if the SQLite transaction had not yet committed.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_markdown(source, meta, body)
+    os.replace(source, target)
+    index_file(conn, target, meta, body)
+    return entry_rel_path(target)
+
+
 def _finish_correction(conn, old_id, new_id, old_rel, new_rel, encoded_meta, body):
     old_rel = resolve_entry_path(conn, old_id) or old_rel
     old_fp = Path(BANK_DIR, old_rel)
@@ -926,6 +955,12 @@ def _finish_correction(conn, old_id, new_id, old_rel, new_rel, encoded_meta, bod
     if old_meta.get("superseded_by") not in ("", None, new_id):
         raise ValueError(f"此条目已有其他后继: {old_id}")
     new_meta = json.loads(encoded_meta)
+    planned_rel = new_rel
+    publish = not is_inbox(old_rel)
+    if publish and is_inbox(planned_rel):
+        curated_rel = f"{_entry_sub(new_meta, curated=True)}/{Path(planned_rel).name}"
+        if _entry_exists(curated_rel) or not _entry_exists(planned_rel):
+            new_rel = curated_rel
     indexed = conn.execute("SELECT path FROM entries WHERE entry_id=?", (new_id,)).fetchone()
     if indexed and _entry_exists(indexed[0]):
         new_rel = indexed[0]
@@ -937,8 +972,15 @@ def _finish_correction(conn, old_id, new_id, old_rel, new_rel, encoded_meta, bod
             raise ValueError(f"更正内容与操作记录冲突: {new_id}")
         new_meta, body = current, actual_body
     else:
+        if not is_inbox(new_rel):
+            new_meta.pop("stage", None)
+            if is_inbox(planned_rel):
+                new_meta["path_aliases"] = [planned_rel]
         _write_markdown(new_fp, new_meta, body)
-    index_file(conn, new_fp, new_meta, body)
+    if publish and is_inbox(new_rel):
+        new_rel = _move_inbox_to_curated(conn, new_rel, new_meta, body)
+    else:
+        index_file(conn, new_fp, new_meta, body)
     if old_meta.get("superseded_by") != new_id or old_meta.get("status") != "invalidated":
         old_meta.update(status="invalidated", superseded_by=new_id, updated_at=now_str())
         _write_markdown(old_fp, old_meta, old_body)
@@ -957,12 +999,6 @@ def _recover_corrections(conn):
         conn.rollback()
         raise
     refresh_existing_preload()
-
-
-def _entry_sub(meta):
-    if meta.get("stage") == INBOX_SUB:
-        return INBOX_SUB
-    return CATEGORY_DIRS.get(meta["category"], ("lessons/patterns", "模式"))[0]
 
 
 def _correct_entry(conn, ref, meta, body, operation_id):
@@ -996,13 +1032,17 @@ def _correct_entry(conn, ref, meta, body, operation_id):
         prior, _ = parse_frontmatter(Path(BANK_DIR, existing).read_text(encoding="utf-8"))
         if prior.get("correction_digest") != digest:
             raise ValueError("操作 ID 已用于其他更正")
-        if old_meta.get("superseded_by") == new_id and old_meta.get("status") == "invalidated":
+        if (old_meta.get("superseded_by") == new_id and old_meta.get("status") == "invalidated"
+                and (is_inbox(old_rel) or not is_inbox(existing))):
             conn.commit()
             refresh_existing_preload()
             return existing
     meta.update(entry_id=new_id, supersedes=old_id, correction_digest=digest)
     # Derived filename lets retried operations find an unindexed file after interruption.
-    new_rel = existing or f"{_entry_sub(meta)}/{new_id}-{slugify(meta['title'])}.md"
+    # Preserve the request digest across upgrades. Placement depends on the current
+    # predecessor, since both sides of a shared correction must be publishable.
+    sub = _entry_sub(meta, curated=not is_inbox(old_rel))
+    new_rel = existing or f"{sub}/{new_id}-{slugify(meta['title'])}.md"
     intent = (old_id, new_id, old_rel, new_rel, json.dumps(meta, ensure_ascii=False), body)
     conn.execute("INSERT INTO pending_corrections VALUES(?,?,?,?,?,?)", intent)
     conn.commit()
@@ -1242,7 +1282,7 @@ def capture_entry(body, title="", category=None, mtype=None, tags=None, confiden
         "category": meta["category"],
         "tags": tag_list,
         "secret": is_secret,
-        "stage": meta["stage"],
+        "stage": INBOX_SUB if is_inbox(rel) else "curated",
         "conflicts": [c["path"] for c in conflicts],
         "body_dups": [d["path"] for d in body_dups],
         "supersedes": sup_res,
@@ -1299,7 +1339,7 @@ def cmd_capture(args):
 
     sup_ref = getattr(args, "supersedes", None)
     rel = _write_entry(meta, body, sup_ref, getattr(args, "operation_id", None))
-    stage_note = " (inbox，待 consolidate 提级)" if meta.get("stage") == INBOX_SUB else ""
+    stage_note = " (inbox，待 consolidate 提级)" if is_inbox(rel) else ""
     print(f"已捕获: {rel}  type={meta['type']} category={meta['category']}"
           + (" 🔒secret" if secret else "") + stage_note)
     if sup_ref:
@@ -1311,14 +1351,16 @@ def cmd_capture(args):
 # 但把"语义相似"换成零成本的"词覆盖率 + bm25"，不引入向量库/LLM）。
 # 旧实现：FTS5 整串当 AND + LIKE 连续子串 → 多词不连续即零结果，
 #        trigram 对 2 字中文完全失效（实测 20 个真实查询 10 个零结果）。
-# 新实现：切词 → 三字组 OR 取候选（含 2 字词 LIKE 兜底）→ 覆盖率×bm25 → 四因子加权。
+# 先按适用范围取 FTS 候选，再补上共享两个汉字二元片段的候选，最后按覆盖率排序。
 
 _QUERY_SPLIT_RE = re.compile(r"[\s,\uff0c\u3001;\uff1b:\uff1a/|\\()\uff08\uff09\[\]\u3010\u3011{}<>\u300a\u300b\"'\u201c\u201d\u2018\u2019?\uff1f!\uff01\u3002.\u00b7~`@#$%^&*+=_\-]+")
 _CONF_VAL = {"high": 1.0, "medium": 0.6, "low": 0.3}
+_HAN_BIGRAM = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]{2}")
+STRONG_MATCH_THRESHOLD = 50
 
 
 def split_query(q):
-    """按空白/标点切词。连续中文不强行切（自然语言整句交给三字组部分匹配）。"""
+    """按空白和标点分词，连续文本交给字组匹配。"""
     return [t for t in _QUERY_SPLIT_RE.split((q or "").strip()) if t.strip()]
 
 
@@ -1371,37 +1413,32 @@ def _trigram_weight(conn, tgs):
     return w
 
 
-def _long_term_profile(conn, term):
-    """长句（>=6 字）的有效片段画像：2 字组 + 稀有度权重。
-
-    关键：库中完全不存在的片段（跨词碎片如"库多久""步到远"）直接剔除，
-    否则它们以 df=0 拿到最高权重、把分母揄大，真词组反而无法区分。
-    返回 ([(unit, weight)], 片段总数)。权重已归一化；片段总数为原始去重后总数
-    （含被剔除的 df=0 片段），用作"命中比例"门槛的分母——否则只剩一个常见片段时
-    归一化会把它的覆盖率拉成 100%。
-    """
-    t = (term or "").strip()
-    if len(t) < 6:
-        return [], 0
-    try:
-        total = conn.execute("SELECT count(*) FROM entries").fetchone()[0] or 1
-    except sqlite3.Error:
-        return [], 0
-    units = list(dict.fromkeys(t[i:i + 2] for i in range(len(t) - 1)))
+def _long_term_profile(conn, term, eligible, filters, total):
+    """Compute scoped bigram weights and candidates that share two distinct Chinese bigrams."""
+    units = list(dict.fromkeys(term[i:i + 2] for i in range(len(term) - 1)))
     prof = []
+    overlaps = {}
     for u in units:
         try:
-            df = conn.execute(
-                "SELECT count(*) FROM entries_fts WHERE title LIKE ? OR body LIKE ?",
-                ("%" + u + "%", "%" + u + "%"),
-            ).fetchone()[0]
+            ids = [rid for (rid,) in conn.execute(
+                "SELECT rowid FROM entries_fts WHERE (title LIKE ? OR body LIKE ?)" + eligible,
+                ["%" + u + "%", "%" + u + "%", *filters],
+            )]
         except sqlite3.OperationalError:
-            df = 0
-        if df < 1:
             continue
-        prof.append((u, math.log(1.0 + total / (1.0 + df))))
-    s = sum(w for _, w in prof)
-    return ([(u, w / s) for u, w in prof] if s else []), len(units)
+        if not ids:
+            continue
+        weight = math.log1p(total / (1 + len(ids)))
+        prof.append((u, weight))
+        if _HAN_BIGRAM.fullmatch(u):
+            for rid in ids:
+                count, acc = overlaps.get(rid, (0, 0.0))
+                overlaps[rid] = count + 1, acc + weight
+    # Apply the candidate limit after counting overlap across all units.
+    candidates = sorted((rid for rid in overlaps if overlaps[rid][0] >= 2),
+                        key=lambda rid: (-overlaps[rid][1], rid))[:400]
+    weight_sum = sum(w for _, w in prof)
+    return [(u, w / weight_sum) for u, w in prof], len(units), candidates
 
 
 def _rank_rows(conn, q, rows, eligible_sql, filters):
@@ -1410,6 +1447,8 @@ def _rank_rows(conn, q, rows, eligible_sql, filters):
     先按适用范围选择候选，词覆盖率决定基础分，新鲜度、重要度与打开次数调节排序。
     同分使用 BM25 和实际打开次数打破平局。
     """
+    if not rows:
+        return []
     terms = split_query(q)
     if not terms:
         # 无查询词：保持原行为（按访问次数）
@@ -1439,6 +1478,13 @@ def _rank_rows(conn, q, rows, eligible_sql, filters):
                 strength.setdefault(rid, 0.0)
         except sqlite3.OperationalError:
             pass
+    lowered = [t.lower() for t in terms]
+    long_prof = {}
+    for lt in dict.fromkeys(t for t in lowered if len(t) >= 6 and (strength or _HAN_BIGRAM.search(t))):
+        profile, n_units, additional = _long_term_profile(conn, lt, eligible, filters, len(rows))
+        long_prof[lt] = profile, n_units
+        for rid in additional:
+            strength.setdefault(rid, 0.0)
     if not strength:
         return []
 
@@ -1453,9 +1499,6 @@ def _rank_rows(conn, q, rows, eligible_sql, filters):
         ):
             texts[rid] = ((ttl or "").lower(), (bd or "").lower())
 
-    lowered = [t.lower() for t in terms]
-    # 长句画像（2 字组稀有度权重）预热一次：lt -> (prof, 片段总数)
-    long_prof = {lt: _long_term_profile(conn, lt) for lt in lowered if len(lt) >= 6}
     scored = []
     for r in rows:
         rid = r[0]
@@ -1481,12 +1524,11 @@ def _rank_rows(conn, q, rows, eligible_sql, filters):
                     elif u in bd:
                         matched_w += wgt * 0.85
                         matched_n += 1
-                # 门槛 25%（按稀有度加权）：只撞上一两个常见片段（如"存在"）的弱命中
-                # 仍会进来，但得分不高——靠上层"相关度偏低"告警提醒 agent 换措辞。
-                # 不用"命中片段数/总片段数"做门槛：会误杀真查询（实测
-                # "怎么查某站的实时水位" 只有 2/9 片段命中，却是正确结果）。
+                # A match on the topic alone can exhaust the normalized in-bank weights.
+                # Discount it by query coverage, without discarding weak but useful hits.
                 if matched_w >= 0.25:
-                    acc += 0.8 * min(1.0, matched_w)
+                    coverage_factor = math.sqrt(matched_n / n_units)
+                    acc += 0.8 * min(1.0, matched_w) * coverage_factor
         if acc <= 0:
             continue    # 无任何真实命中：不靠弱碎片凑数
         coverage = min(1.0, acc / len(terms))
@@ -1525,6 +1567,10 @@ def read_entry_snapshot(rel):
     return (meta, body, text) if meta else None
 
 
+def _has_search_tag(tags, tag):
+    return tag.strip().casefold() in {t.casefold() for t in _tags_of(tags)}
+
+
 def public_card(rel, row_id, hits, score, *, device="all", category=None, tag=None,
                 statuses=("active",)):
     snapshot = read_entry_snapshot(rel)
@@ -1534,7 +1580,7 @@ def public_card(rel, row_id, hits, score, *, device="all", category=None, tag=No
     status = meta.get("status", "active")
     tags = ",".join(meta.get("tags") or [])
     cat = normalize_category(meta.get("category", ""), rel)
-    if status not in statuses or category and cat != category or tag and tag not in tags:
+    if status not in statuses or category and cat != category or tag and not _has_search_tag(tags, tag):
         return None
     scope, origin = _device_view(tags)
     if device not in ("all", None) and scope == "scope:device":
@@ -1617,8 +1663,9 @@ def search_items(q, limit=10, category=None, tag=None, device="all", bump_hits=T
         sql += " AND category=?"
         params.append(category)
     if tag:
-        sql += " AND tags LIKE ?"
-        params.append(f"%{tag}%")
+        conn.create_function("has_search_tag", 2, _has_search_tag)
+        sql += " AND has_search_tag(tags, ?)"
+        params.append(tag)
     if device and device != "all":
         want = get_device_name() if device == "local" else device
 
@@ -1658,15 +1705,17 @@ def cmd_search(args):
     # 受限沙箱：索引是 immutable 快照（看不到未 checkpoint 的 WAL），优先问 daemon 取实时视图；
     # daemon 不可用则回落本地只读（daemon 每次写完即关连接，WAL 无残留时可等价）。
     out = None
-    if _probe_confined() and not args.category and not args.tag:
+    if _probe_confined():
         try:
             device = getattr(args, "device", None) or "all"
-            remote = daemon_call({"cmd": "search", "query": q, "limit": args.limit, "device": device})
+            remote = daemon_call({"cmd": "search", "query": q, "limit": args.limit, "device": device,
+                                  "category": args.category, "tag": args.tag})
             out = []
             for hit in remote.get("hits", []):
                 fp = _resolve_entry_path(hit["path"])
                 if fp:
-                    card = public_card(entry_rel_path(fp), hit["id"], hit["hits"], hit["score"], device=device)
+                    card = public_card(entry_rel_path(fp), hit["id"], hit["hits"], hit["score"],
+                                       device=device, category=args.category, tag=args.tag)
                     if card:
                         card.update(opened=hit.get("opened", 0), shown=hit.get("shown", 0))
                         out.append(card)
@@ -1705,7 +1754,7 @@ def cmd_search(args):
         print("(无匹配)")
         return 0
     # 弱命中告警：词法检索无法证明"库中无此记忆"，分数很低时提示换措辞或用 synthesize
-    if out[0]["score"] < 50:
+    if out[0]["score"] < STRONG_MATCH_THRESHOLD:
         print(f"⚠️ 相关度偏低（最高 {out[0]['score']}）：词法未找到可确认的记忆，"
               f"可能是措辞差异，建议换词重搜或加 --synthesize。")
     if multi_groups:
@@ -2115,13 +2164,13 @@ def main():
     pc.add_argument("--scope", choices=["scope:device", "scope:global"], help="v2.2 适用范围（缺省按正文环境特征自动推断）")
     pc.add_argument("--applies", help="经验适用边界（如 \"Windows GBK 控制台\"），写入 frontmatter applies_to")
     pc.add_argument("--stage", choices=["inbox", "curated"], default="inbox",
-                    help="写入位置：inbox=收件箱（默认，由 consolidate 提级）/ curated=直接进正式库")
+                    help="默认进收件箱。选择 curated 或更正正式条目时直接进正式库")
     pc.set_defaults(func=cmd_capture)
 
     ps = sub.add_parser("search", help="检索记忆")
     ps.add_argument("query", nargs="?")
     ps.add_argument("--category")
-    ps.add_argument("--tag")
+    ps.add_argument("--tag", help="按完整标签过滤，忽略大小写和两端空白")
     ps.add_argument("--limit", type=int, default=20)
     ps.add_argument("--json", action="store_true")
     ps.add_argument("--synthesize", action="store_true", help="LLM 综合回答（冷路径，强制来源标注）")

@@ -76,6 +76,8 @@
 - `health` 增「收件箱待提级」计数
 - `bank/.gitignore` 加 `inbox/`（追加型目录多设备必然冲突，与 CONFLICTS.md 同理）
 
+当 `--supersedes` 指向正式库时，后继直接进入正式库。同步在同一份 Git 快照中验证旧条目的失效状态和后继引用。已有的收件箱后继可以由 `consolidate auto` 提级。
+
 ## 取舍
 
 **采纳 Codex 的**：常驻摘要（注入结论而非索引）、两阶段管线（抽取 ≠ 入库）、ad-hoc 通道、
