@@ -12,9 +12,13 @@
 测试条目统一带 `排序回归` 标记，结束后物理删除 + 重建索引，不污染真实库。
 """
 import json
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 for stream in (sys.stdout, sys.stderr):
     try:
@@ -47,17 +51,19 @@ def check(name, cond, detail=""):
         print(f"  [FAIL] {name}  {detail}")
 
 
-def search(q, limit=10):
-    rc, out, err = run("search", q, "--json", "--limit", str(limit))
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return []
+def search(q, limit=10, tag=None):
+    extra = ["--tag", tag] if tag is not None else []
+    rc, out, err = run("search", q, "--json", "--limit", str(limit), *extra)
+    if rc:
+        raise RuntimeError(err or out)
+    return json.loads(out)
 
 
-def add(title, body):
-    run("capture", "--title", title, "--body", body, "--category", "knowledge",
-        "--type", "fact", "--confidence", "high")
+def add(title, body, *extra):
+    rc, out, err = run("capture", "--title", title, "--body", body, "--category", "knowledge",
+                       "--type", "fact", "--confidence", "high", *extra)
+    if rc:
+        raise RuntimeError(err or out)
 
 
 def cleanup():
@@ -106,6 +112,23 @@ def main():
     check("整句查询：相关条目进前 3",
           any("排频" in it["title"] for it in r[:3]), f"top3={[x['title'] for x in r[:3]]}")
 
+    # No contiguous three-character substring is shared with the relevant entry.
+    r = search("断面怎么做排频")
+    check("整句中的两个分散短词召回正确条目", bool(r) and "排频" in r[0]["title"], str(r[:1]))
+    add(f"{MARK}灰度发布作业手册", "灰度发布作业手册")
+    r = search("本月灰度发布的预算由哪位主管审批")
+    check("同一主题但没有回答的问题不算强匹配", not r or r[0]["score"] < 50, str(r[:1]))
+
+    main_project_title = f"{MARK}主项目验收流程"
+    add(main_project_title, "直属团队使用甲清单", "--tags", "project:alpha,release%")
+    add(f"{MARK}移动项目验收流程", "移动团队使用乙清单", "--tags", "project:alpha-mobile,release-mobile")
+    for tag in ("project:alpha", "  PROJECT:ALPHA  "):
+        r = search("验收流程", tag=tag)
+        check(f"按完整标签匹配 {tag!r}",
+              [h["title"] for h in r] == [main_project_title], str(r))
+    r = search("验收流程", tag="release%")
+    check("标签中的百分号按字面匹配", [h["title"] for h in r] == [main_project_title], str(r))
+
     # ④ 覆盖率：只含单词的条目应排在双词条目之后
     r = search("断面 排频", limit=10)
     titles = [it["title"] for it in r]
@@ -142,6 +165,25 @@ def main():
     spec = _iu.spec_from_file_location("mt_rebuild", TOOL)
     _mt = _iu.module_from_spec(spec)
     spec.loader.exec_module(_mt)
+    import daemon
+    all_cards = search("验收流程")
+    mobile = next(h for h in all_cards if "移动项目" in h["title"])
+    check("来源卡片按当前元数据重新检查完整标签",
+          _mt.public_card(mobile["path"], mobile["id"], 0, 1, tag="project:alpha") is None)
+    r = daemon._daemon_search("验收流程", tag=" PROJECT:ALPHA ")
+    check("daemon 同样按完整标签匹配", [h["title"] for h in r] == [main_project_title])
+    args = SimpleNamespace(query="验收流程", limit=10, category="knowledge", tag=" PROJECT:ALPHA ",
+                           device="all", json=True, synthesize=False)
+    output = StringIO()
+    # Use an unfiltered response to check that the sandboxed CLI still enforces the tag locally.
+    with patch.object(_mt, "_probe_confined", return_value=True), \
+            patch.object(_mt, "daemon_call", return_value={"hits": all_cards}) as daemon_call, \
+            redirect_stdout(output):
+        _mt.cmd_search(args)
+    payload = daemon_call.call_args.args[0]
+    check("只读 CLI 向 daemon 传递过滤条件并在本地复核",
+          payload["tag"] == args.tag and payload["category"] == args.category
+          and [h["title"] for h in json.loads(output.getvalue())] == [main_project_title])
     _mt.rebuild_index(verbose=False)
     hits_after = sum(it["hits"] for it in search("断面 排频"))
     check("索引重建保留 hits", hits_after >= hits_before, f"{hits_before} → {hits_after}")

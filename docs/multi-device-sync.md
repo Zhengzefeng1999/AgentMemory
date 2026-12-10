@@ -81,6 +81,8 @@ git pull origin main
 
 成功的同步会从本机 Markdown 对账 SQLite 索引并刷新已有的预热文件。只有对账成功才返回成功。Git 已完成而索引刷新失败时，修复报错的文件或磁盘权限，再执行一次 `python scripts/sync_memory.py pull` 即可重试。
 
+同步命令要求 `bank/` 当前检出 `main`。提交和推送会核对条目编码和更正引用，防止发布缺少后继的失效记录。旧版本若把更正留在收件箱，请在原设备运行 `python scripts/memory_tool.py consolidate --mode auto`，提级更正链后再同步。
+
 ## 四、日常使用铁律（防出错）
 
 1. **永远先 pull，再写，再 push** —— 顺序不可颠倒

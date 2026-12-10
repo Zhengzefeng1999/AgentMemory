@@ -20,7 +20,6 @@ import datetime
 import json
 import os
 import re
-import sqlite3
 from contextlib import closing
 from pathlib import Path
 import sys
@@ -32,10 +31,11 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 sys.path.insert(0, SCRIPTS)
 
 from memory_tool import (  # noqa: E402
-    BANK_DIR, CATEGORY_DIRS, INBOX_DIR, INDEX_DB, _body_hash, _utf8, _write_markdown, all_entry_files,
-    index_file, entry_identity, refresh_existing_preload, model_sources,
-    apply_usage_signals, build_frontmatter, entry_rel_path, get_conn, init_schema, is_inbox,
-    load_config, now_str, parse_frontmatter, rebuild_index, title_similarity, usage_signals,
+    BANK_DIR, INBOX_DIR, _body_hash, _move_inbox_to_curated, _refuse_write, _utf8, _write_markdown, all_entry_files,
+    index_file, refresh_existing_preload, model_sources,
+    apply_usage_signals, entry_rel_path, get_conn, init_schema, is_inbox,
+    load_config, now_str, parse_frontmatter, read_entry_snapshot, rebuild_index,
+    resolve_entry_path, title_similarity, usage_signals,
 )
 from security_rules import scan_text  # noqa: E402
 
@@ -69,18 +69,47 @@ def _load_env():
 
 def collect_entries():
     entries = []
-    # 使用信号（hits/last_accessed）只在 INDEX.db 里（search/get 只 UPDATE 索引，不回写
-    # frontmatter）。不在这里注入的话，find_cold / find_stale 读到的 hits 恒为 0、
-    # last_accessed 恒为空 → 双信号衰减永不触发（2026-11-13 实测 find_cold 返回 0 条）。
+    # Lifecycle selection uses recorded opens from SQLite. Keep the disk metadata
+    # as well so a write can detect edits since this scan.
     signals = usage_signals(refresh=True)
     for fp in all_entry_files():
-        with open(fp, encoding="utf-8") as f:
-            text = f.read()
-        meta, body = parse_frontmatter(text)
+        try:
+            stored, body = parse_frontmatter(Path(fp).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue  # A concurrent writer may have moved the entry.
         rel = entry_rel_path(fp)
-        apply_usage_signals(meta, rel, signals)
-        entries.append({"path": fp, "rel": rel, "meta": meta, "body": body})
+        meta = apply_usage_signals(stored.copy(), rel, signals)
+        entries.append({"path": fp, "rel": rel, "meta": meta, "body": body, "stored_meta": stored})
     return entries
+
+
+def _read_unchanged(entry):
+    try:
+        meta, body = parse_frontmatter(Path(entry["path"]).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if meta == entry["stored_meta"] and body == entry["body"]:
+        return meta, body
+    return None
+
+
+def _update_if_current(conn, entry, changes, *, check_opens=False):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _read_unchanged(entry)
+        if current is None:
+            return False
+        if check_opens:
+            signal = conn.execute("SELECT opened, last_opened FROM entries WHERE path=?",
+                                  (entry["rel"],)).fetchone() or (0, "")
+            snapshot = entry["meta"]
+            if signal != (snapshot["hits"], snapshot["last_accessed"]):
+                return False
+        meta, body = current
+        meta.update(changes, updated_at=now_str())
+        _write_markdown(entry["path"], meta, body)
+        index_file(conn, entry["path"], meta, body)
+    return True
 
 
 def find_duplicates(entries):
@@ -162,6 +191,48 @@ def write_conflicts_md(dups, verbose=True):
     return n_groups
 
 
+def _promote_linked_corrections(entries):
+    """Repair pre-upgrade chains already linked from a shared, invalidated entry."""
+    promoted = 0
+    roots = [entry for entry in entries if not is_inbox(entry["rel"])
+             and entry["meta"].get("status") == "invalidated"
+             and entry["meta"].get("superseded_by")]
+    if not roots:
+        return promoted
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for root in roots:
+                current = _read_unchanged(root)
+                if current is None:
+                    continue
+                ref = current[0]["superseded_by"]
+                chain = {}
+                while ref:
+                    rel = resolve_entry_path(conn, ref)
+                    if not rel or rel == root["rel"] or rel in chain:
+                        break
+                    if not is_inbox(rel):
+                        ref = None
+                        break
+                    successor = read_entry_snapshot(rel)
+                    if successor is None:
+                        break
+                    meta, body, _ = successor
+                    chain[rel] = (meta, body)
+                    ref = meta.get("superseded_by")
+                if ref:
+                    continue
+                for rel, (meta, body) in reversed(list(chain.items())):
+                    try:
+                        _move_inbox_to_curated(conn, rel, meta, body)
+                    except FileExistsError:
+                        break
+                    promoted += 1
+    return promoted
+
+
 def promote_inbox(entries, verbose=True):
     """收件箱提级：把 bank/inbox/ 下已消化的条目移进正式分类目录。
 
@@ -175,70 +246,64 @@ def promote_inbox(entries, verbose=True):
       - 其余 → 移进对应 category 目录，stage 标记移除，并迁移 INDEX.db 中的 uid/path
         以保留 inbox 期间累计的 hits/last_accessed 使用信号
     """
+    repaired = _promote_linked_corrections(entries) if any(is_inbox(e["rel"]) for e in entries) else 0
+    if repaired:
+        entries = collect_entries()
     curated = [e for e in entries if not is_inbox(e["rel"]) and e["meta"].get("status") == "active"]
-    curated_hashes = {_body_hash(c["body"]): c["rel"] for c in curated if c.get("body", "").strip()}
-    stats = {"promoted": 0, "duplicate": 0, "conflict": 0}
-    for e in [x for x in entries if is_inbox(x["rel"])]:
-        if e["meta"].get("status") != "active":
-            continue
-        meta, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
-        bh = _body_hash(body) if body.strip() else ""
-        dup = curated_hashes.get(bh) if bh else None
-        if dup:
-            if dup not in (meta.get("conflicts") or []):
-                meta["conflicts"] = list(meta.get("conflicts") or []) + [dup]
-                _write_markdown(e["path"], meta, body)
-            stats["duplicate"] += 1
+    curated_hashes = {}
+    for entry in curated:
+        if entry["body"].strip():
+            curated_hashes.setdefault(_body_hash(entry["body"]), []).append(entry)
+    stats = {"promoted": repaired, "duplicate": 0, "conflict": 0}
+    inbox = [e for e in entries if is_inbox(e["rel"])]
+    if not inbox:
+        if repaired:
+            refresh_existing_preload()
+        return stats
+
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        for entry in inbox:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    meta, body = parse_frontmatter(Path(entry["path"]).read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
+                if meta.get("status") != "active":
+                    continue
+                bh = _body_hash(body) if body.strip() else ""
+                duplicate = next((e for e in curated_hashes.get(bh, []) if _read_unchanged(e)), None)
+                near = None
+                if not duplicate:
+                    near = next((e for e in curated
+                                 if title_similarity(meta.get("title", ""), e["meta"].get("title", "")) >= 0.9
+                                 and _read_unchanged(e)), None)
+                other = duplicate or near
+                if other:
+                    conflicts = list(meta.get("conflicts") or [])
+                    if other["rel"] not in conflicts:
+                        meta["conflicts"] = conflicts + [other["rel"]]
+                        _write_markdown(entry["path"], meta, body)
+                        index_file(conn, entry["path"], meta, body)
+                    stats["duplicate" if duplicate else "conflict"] += 1
+                    if verbose:
+                        print(f"  [inbox 留观] {entry['rel']} ≈ {other['rel']}（未提级）")
+                    continue
+                try:
+                    new_rel = _move_inbox_to_curated(conn, entry["rel"], meta, body)
+                except FileExistsError:
+                    stats["duplicate"] += 1
+                    continue
+                path = Path(BANK_DIR, new_rel)
+                stored, moved_body = parse_frontmatter(path.read_text(encoding="utf-8"))
+            moved = {"path": path, "rel": new_rel, "meta": stored, "body": moved_body, "stored_meta": stored}
+            curated.append(moved)
+            if bh:
+                curated_hashes.setdefault(bh, []).append(moved)
+            stats["promoted"] += 1
             if verbose:
-                print(f"  [inbox 正文重复] {e['rel']} == {dup}（未提级）")
-            continue
-        near = None
-        for c in curated:
-            if title_similarity(meta.get("title", ""), c["meta"].get("title", "")) >= 0.9:
-                near = c["rel"]
-                break
-        if near:
-            # 不静默并库，也不提级：记进 conflicts，等人工/LLM 裁决（ADR-0001/0006）
-            if near not in (meta.get("conflicts") or []):
-                meta["conflicts"] = list(meta.get("conflicts") or []) + [near]
-                _write_markdown(e["path"], meta, body)
-            stats["conflict"] += 1
-            if verbose:
-                print(f"  [inbox 留观] {e['rel']} ≈ {near}（近同名，未提级）")
-            continue
-        sub = CATEGORY_DIRS.get(meta.get("category"), ("lessons/patterns", "模式"))[0]
-        dst_dir = os.path.join(BANK_DIR, sub)
-        os.makedirs(dst_dir, exist_ok=True)
-        dst = os.path.join(dst_dir, os.path.basename(e["path"]))
-        if os.path.exists(dst):
-            stats["duplicate"] += 1
-            continue
-        with closing(get_conn()) as conn:
-            init_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            if not os.path.exists(e["path"]) or os.path.exists(dst):
-                continue
-            current, current_body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
-            if current != meta or current_body != body:
-                continue
-            meta["entry_id"] = entry_identity(meta, e["rel"])
-            aliases = list(meta.get("path_aliases") or [])
-            if e["rel"] not in aliases:
-                aliases.append(e["rel"])
-            meta["path_aliases"] = aliases
-            meta.pop("stage", None)
-            meta["updated_at"] = now_str()
-            _write_markdown(e["path"], meta, body)
-            os.replace(e["path"], dst)
-            new_rel = entry_rel_path(dst)
-            index_file(conn, dst, meta, body)
-            conn.commit()
-        curated.append({"path": dst, "rel": new_rel, "meta": meta, "body": body})
-        if bh:
-            curated_hashes[bh] = new_rel
-        stats["promoted"] += 1
-        if verbose:
-            print(f"  [inbox→提级] {e['rel']} → {sub}/")
+                print(f"  [inbox→提级] {entry['rel']} → {new_rel}")
     if stats["promoted"]:
         refresh_existing_preload()
     if verbose and any(stats.values()):
@@ -260,6 +325,13 @@ def stale_thresholds():
     return u, r
 
 
+def _days_since(value, today):
+    try:
+        return (today - datetime.date.fromisoformat(str(value or "")[:10])).days
+    except ValueError:
+        return None
+
+
 def find_cold(entries, updated_days=None, read_days=None):
     """双信号冷条目（ADR-0003）：长期未更新 且 长期未读取。
 
@@ -275,19 +347,8 @@ def find_cold(entries, updated_days=None, read_days=None):
         meta = e["meta"]
         if meta.get("status") != "active" or meta.get("pinned"):
             continue  # pinned 永不衰减
-        u = str(meta.get("updated_at", ""))[:10]
-        la = str(meta.get("last_accessed", ""))[:10]
-        updated_ago = read_ago = None
-        try:
-            if u:
-                updated_ago = (today - datetime.date.fromisoformat(u)).days
-        except ValueError:
-            pass
-        try:
-            if la:
-                read_ago = (today - datetime.date.fromisoformat(la)).days
-        except ValueError:
-            pass
+        updated_ago = _days_since(meta.get("updated_at"), today)
+        read_ago = _days_since(meta.get("last_accessed"), today)
         # 无读取记录视为从未读取（read_ago 为 None → 认为很旧）
         if updated_ago is not None and updated_ago > updated_days and (read_ago is None or read_ago > read_days):
             cold.append({"entry": e, "updated_ago": updated_ago, "read_ago": read_ago})
@@ -295,51 +356,46 @@ def find_cold(entries, updated_days=None, read_days=None):
 
 
 def apply_decay(cold, verbose=True):
-    """双信号衰减：high→medium→low→归档。返回归档数。"""
-    archived = 0
-    order = {"high": 2, "medium": 1, "low": 0}
-    for c in cold:
-        e = c["entry"]
-        meta, body = e["meta"], e["body"]
-        cur = meta.get("confidence", "medium")
-        lvl = order.get(cur, 1)
-        if lvl == 0:
-            meta["status"] = "archived"
-            archived += 1
+    """Apply the cold-entry transitions and return counts of changed and archived entries."""
+    decayed = archived = 0
+    if not cold:
+        return decayed, archived
+    next_confidence = {"high": "medium", "medium": "low"}
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        for candidate in cold:
+            entry = candidate["entry"]
+            confidence = entry["meta"].get("confidence", "medium")
+            changes = {"status": "archived"} if confidence == "low" else {
+                "confidence": next_confidence.get(confidence, "low"),
+            }
+            if not _update_if_current(conn, entry, changes, check_opens=True):
+                continue
+            decayed += 1
+            archived += confidence == "low"
             if verbose:
-                print(f"  [归档] {e['rel']} （{c['updated_ago']}天未更新 / 读取{c['read_ago']}）")
-        else:
-            nxt = {2: "medium", 1: "low"}[lvl]
-            meta["confidence"] = nxt
-            if verbose:
-                print(f"  [降级] {e['rel']} {cur}→{nxt} （{c['updated_ago']}天未更新 / 读取{c['read_ago']}）")
-        meta["updated_at"] = now_str()
-        stored, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
-        for field in ("confidence", "status", "updated_at"):
-            if field in meta:
-                stored[field] = meta[field]
-        _write_markdown(e["path"], stored, body)
-    return archived
+                action = "归档" if confidence == "low" else f"降级 {confidence}→{changes['confidence']}"
+                print(f"  [{action}] {entry['rel']} （{candidate['updated_ago']}天未更新 / 读取{candidate['read_ago']}）")
+    return decayed, archived
 
 
 def find_stale(entries, months=6):
-    """（保留 v1）超期无命中的低置信度条目"""
-    cutoff = datetime.date.today() - datetime.timedelta(days=months * 30)
+    """Legacy archival rule for old verification dates and unused, low-confidence entries."""
+    today = datetime.date.today()
+    updated_days, _ = stale_thresholds()
     stale = []
-    for e in entries:
-        meta = e["meta"]
-        if meta.get("status") != "active" or meta.get("pinned"):
+    for entry in entries:
+        meta = entry["meta"]
+        if meta.get("status") != "active" or meta.get("pinned") or meta.get("confidence") != "low":
             continue
         if int(meta.get("hits", 0)) > 0:
             continue
-        v = meta.get("verified_at", "")
-        if v:
-            try:
-                d = datetime.date.fromisoformat(v)
-                if d < cutoff and meta.get("confidence") == "low":
-                    stale.append(e)
-            except ValueError:
-                pass
+        updated_ago = _days_since(meta.get("updated_at"), today)
+        verified_ago = _days_since(meta.get("verified_at"), today)
+        if updated_ago is not None and updated_ago <= updated_days:
+            continue
+        if verified_ago is not None and verified_ago > months * 30:
+            stale.append(entry)
     return stale
 
 
@@ -407,21 +463,18 @@ def run_auto(verbose=True):
     entries = collect_entries()
     cold = find_cold(entries)
     decayed_rels = {c["entry"]["rel"] for c in cold}
-    archived_decay = apply_decay(cold, verbose)
-    # 避免同一轮内先被 apply_decay 降为 low、紧接着又被 find_stale 直接归档（跳过 low 缓冲期）
+    decayed, archived_decay = apply_decay(cold, verbose)
+    # Avoid a second lifecycle transition for the same entry in this pass.
     stale = [e for e in find_stale(entries) if e["rel"] not in decayed_rels]
-
-    # v1 stale 归档（保留）
     archived_old = 0
-    for e in stale:
-        meta, body = e["meta"], e["body"]
-        meta["status"] = "archived"
-        meta["updated_at"] = now_str()
-        stored, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
-        stored.update(status="archived", updated_at=meta["updated_at"])
-        _write_markdown(e["path"], stored, body)
-        archived_old += 1
+    if stale:
+        with closing(get_conn()) as conn:
+            init_schema(conn)
+            archived_old = sum(_update_if_current(conn, entry, {"status": "archived"}, check_opens=True)
+                               for entry in stale)
 
+    if decayed or archived_old:
+        entries = collect_entries()
     inbox_stats = promote_inbox(entries, verbose)
     rebuild_index(verbose=False)
     refresh_existing_preload()
@@ -440,12 +493,12 @@ def run_auto(verbose=True):
         print(f"  疑似重复    : {sum(len(v) for v in dups.values())} 条 / {len(dups)} 组")
         for k, v in dups.items():
             print(f"    [{k[0]}:{k[1][:30]}] → {len(v)} 条重复")
-        print(f"  双信号冷条目: {len(cold)}（衰减: 降级 {len(cold) - archived_decay} / 归档 {archived_decay}）")
+        print(f"  双信号冷条目: {len(cold)}（衰减: 降级 {decayed - archived_decay} / 归档 {archived_decay}）")
         print(f"  v1 过期归档  : {archived_old} 条")
         print(f"  模式统计    : {len(pats)} 个标签")
         print(f"  新增候选    : {new_cands}")
         print(f"  收件箱提级  : {inbox_stats['promoted']} 条")
-    return {"dups": len(dups), "decayed": len(cold), "archived": archived_decay + archived_old,
+    return {"dups": len(dups), "decayed": decayed, "archived": archived_decay + archived_old,
             "candidates": len(new_cands), "inbox_promoted": inbox_stats["promoted"]}
 
 
@@ -456,27 +509,24 @@ def run_security_rescan(verbose=True):
     entries = collect_entries()
     today = datetime.date.today()
     changed = 0
-    for e in entries:
-        meta = e["meta"]
-        if meta.get("secret"):
-            continue
-        u = str(meta.get("updated_at", ""))[:10]
-        try:
-            if u and (today - datetime.date.fromisoformat(u)).days > 7:
+    with closing(get_conn()) as conn:
+        init_schema(conn)
+        for e in entries:
+            meta = e["meta"]
+            if meta.get("secret"):
                 continue
-        except ValueError:
-            continue
-        text = f"{meta.get('title', '')}\n{e['body']}"
-        blocked, reason, marked, _ = scan_text(text)
-        if blocked or marked:
-            meta["secret"] = True
-            meta["updated_at"] = now_str()
-            stored, body = parse_frontmatter(Path(e["path"]).read_text(encoding="utf-8"))
-            stored.update(secret=True, updated_at=meta["updated_at"])
-            _write_markdown(e["path"], stored, body)
-            changed += 1
-            if verbose:
-                print(f"  [补扫→secret] {e['rel']}  {reason or marked}")
+            u = str(meta.get("updated_at", ""))[:10]
+            try:
+                if u and (today - datetime.date.fromisoformat(u)).days > 7:
+                    continue
+            except ValueError:
+                continue
+            text = f"{meta.get('title', '')}\n{e['body']}"
+            blocked, reason, marked, _ = scan_text(text)
+            if (blocked or marked) and _update_if_current(conn, e, {"secret": True}):
+                changed += 1
+                if verbose:
+                    print(f"  [补扫→secret] {e['rel']}  {reason or marked}")
     if changed:
         rebuild_index(verbose=False)
         refresh_existing_preload()
@@ -683,12 +733,14 @@ def main():
     _utf8("")
     if args.report:
         run_report()
-    else:
-        run_auto()
-        if args.mode == "llm":
-            run_security_rescan()
-            run_llm()
-        refresh_summary(offline=(args.mode != "llm"))
+        return 0
+    if _refuse_write("consolidate"):
+        return 1
+    run_auto()
+    if args.mode == "llm":
+        run_security_rescan()
+        run_llm()
+    refresh_summary(offline=(args.mode != "llm"))
     return 0
 
 

@@ -31,6 +31,7 @@ import datetime
 import os
 import sqlite3
 from contextlib import closing
+from functools import lru_cache
 import subprocess
 import sys
 
@@ -70,6 +71,8 @@ def reconcile_index():
     """Refresh the local derived data even when retrying an already completed pull."""
     import memory_tool as mt
     _, head = run_git(["rev-parse", "HEAD"])
+    _, tree = run_git(["rev-parse", head.strip() + "^{tree}"])
+    validate_publication(tree.strip())
     if mt._probe_confined():
         raise RuntimeError("索引为只读，无法写入")
     count = mt.rebuild_index(verbose=False, strict=True)
@@ -124,6 +127,95 @@ def sync_pull(label="①"):
     return "fail"
 
 
+def require_main():
+    rc, ref = run_git(["symbolic-ref", "--quiet", "HEAD"], check=False)
+    if rc or ref.strip() != "refs/heads/main":
+        current = ref.strip() if not rc else "detached HEAD"
+        raise SystemExit(f"同步仅支持 bank 的 main 分支，当前为 {current}。请先检查 git status。")
+
+
+def committed_entries(tree):
+    """Read actual Git blobs. The working tree may contain ignored or newer successors."""
+    import memory_tool as mt
+    folders = {mt.INBOX_SUB, *(sub for sub, _ in mt.CATEGORY_DIRS.values())}
+    _, listing = run_git(["ls-tree", "-r", "-z", tree])
+    with subprocess.Popen(["git", "-C", BANK_DIR, "cat-file", "--batch"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:
+        try:
+            for item in listing.split("\0"):
+                if not item:
+                    continue
+                info, path = item.split("\t", 1)
+                if path.rpartition("/")[0] not in folders or not path.endswith(".md"):
+                    continue
+                mode, kind, oid = info.split()
+                if kind != "blob" or mode not in ("100644", "100755"):
+                    raise ValueError(f"记忆条目需要是普通文件: {path}")
+                reader.stdin.write((oid + "\n").encode("ascii"))
+                reader.stdin.flush()
+                header = reader.stdout.readline().split()
+                if len(header) != 3 or header[1] != b"blob":
+                    raise ValueError(f"无法读取 Git 对象: {path}")
+                data = reader.stdout.read(int(header[2]))
+                if reader.stdout.read(1) != b"\n":
+                    raise ValueError(f"Git 对象读取不完整: {path}")
+                try:
+                    meta, _ = mt.parse_frontmatter(data.decode("utf-8").replace("\r\n", "\n"))
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"条目需要 UTF-8 编码: {path}") from exc
+                yield path, meta
+        finally:
+            reader.stdin.close()
+            reader.stdout.close()
+
+
+@lru_cache(maxsize=2)
+def validate_publication(tree):
+    """A peer must be able to resolve each published correction from this tree alone."""
+    import memory_tool as mt
+    refs, leaves, entries = {}, {}, {}
+    for path, meta in committed_entries(tree):
+        previous_paths = meta.get("path_aliases") or []
+        if not isinstance(previous_paths, list):
+            raise ValueError(f"条目 path_aliases 必须是列表: {path}")
+        aliases = [path, *(alias.replace("\\", "/") for alias in previous_paths)]
+        eid = mt.entry_identity(meta, path)
+        for ref in [eid, *aliases, *(mt._legacy_uid(alias) for alias in aliases)]:
+            if ref in refs and refs[ref] != path:
+                raise ValueError(f"条目引用冲突: {path}, {refs[ref]}")
+            refs[ref] = path
+        leaves.setdefault(path.rsplit("/", 1)[1], []).append(path)
+        entries[path] = meta
+    successors = {}
+    for path, meta in entries.items():
+        successor = meta.get("superseded_by")
+        if not successor:
+            continue
+        if not isinstance(successor, str):
+            raise ValueError(f"条目 superseded_by 必须是单个引用: {path}")
+        successor = successor.replace("\\", "/")
+        target = refs.get(successor)
+        if not target and successor.startswith("inbox__") and "/" not in successor:
+            successor = "inbox/" + successor[len("inbox__"):] + ".md"
+            target = refs.get(successor)
+        if not target and mt.is_inbox(successor):
+            matches = leaves.get(successor.rsplit("/", 1)[-1], [])
+            if len(matches) == 1:
+                target = matches[0]
+        if not target or target == path:
+            raise ValueError(f"更正后继未随条目发布: {path} → {successor}。请检查后继是否仍在被忽略的收件箱中。")
+        successors[path] = target
+    # A snapshot taken halfway through a correction can contain a new successor and
+    # its still-active predecessor. Inbox-only predecessors may legitimately be absent.
+    for path, meta in entries.items():
+        if not meta.get("correction_digest"):
+            continue
+        predecessor = refs.get(meta.get("supersedes"))
+        if predecessor and (entries[predecessor].get("status", "active") == "active"
+                            or successors.get(predecessor) != path):
+            raise ValueError(f"更正未完成: {predecessor} 和后继 {path}。请完成更正后重试同步。")
+
+
 def sync_commit(message=None):
     print("② 提交本地新增记忆...")
     # Filter the NUL-delimited list before staging: an ignored path named explicitly
@@ -144,6 +236,8 @@ def sync_commit(message=None):
     if not status.strip():
         print("   本地无变更, 无需提交。")
         return False
+    _, tree = run_git(["write-tree"])
+    validate_publication(tree.strip())
     if message is None:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         message = f"sync [{device_name()}] {ts}"
@@ -163,7 +257,12 @@ def sync_commit(message=None):
 
 def sync_push():
     print("③ 推送至远端 (普通 push, 绝不 force)...")
-    rc, out = run_git(["push", "origin", "main"], check=False)
+    require_main()
+    _, head = run_git(["rev-parse", "--verify", "refs/heads/main"])
+    head = head.strip()
+    _, tree = run_git(["rev-parse", head + "^{tree}"])
+    validate_publication(tree.strip())
+    rc, out = run_git(["push", "origin", head + ":refs/heads/main"], check=False)
     if rc != 0:
         low = out.lower()
         if "non-fast-forward" in low or "fetch first" in low or "rejected" in low:
@@ -203,6 +302,7 @@ def main():
         cmd_status()
         return 0
 
+    require_main()
     if args.cmd in ("pull", "full"):
         state = sync_pull()
         if state == "dirty" and args.cmd == "full":
@@ -236,4 +336,7 @@ def refresh_after_sync():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as exc:
+        sys.exit(f"同步失败: {exc}")
