@@ -1,10 +1,9 @@
 # 🧠 AgentMemory · 记忆银行
 
-> 可移植、零依赖、低成本、自进化的 Agent 会话记忆库。
-> 突破 pi memory 5000 chars 限制，任何 Agent 客户端（pi / Claude Code / CodeBuddy）可读写同一套记忆。
-> v2：自动捕获 + 类型体系 + 三层安全网 + 双信号生命周期 + 本地 daemon
-> **v2.1：溯源标签（project/agent）+ 更正流（--supersedes）+ consolidate 统一入口**（架构决策见 `docs/adr/`）
-> **v2.3：检索质量重写（零结果 8/16→0/16，召回@5 0.26→0.92）+ 治理清单幂等化 + 经验适用边界**
+> 可移植的 Agent 会话记忆库。pi、Claude Code、CodeBuddy 和 Codex 等客户端可通过 CLI 或本地 daemon 读写同一套记忆。
+> Markdown 保存记忆正本，SQLite 提供本地全文检索。支持自动捕获、条目更正、会话预热和跨设备 Git 同步。
+
+[快速开始](#快速开始) · [多设备同步指南](docs/multi-device-sync.md) · [升级与回退](docs/lifecycle-upgrade.md)
 
 ## 架构总览
 
@@ -25,6 +24,15 @@
 
 ## 版本能力
 
+### 当前主分支
+
+| 能力 | 当前行为 |
+|---|---|
+| **捕获与更正** | 普通 `capture` 默认进入收件箱。更正正式条目时，后继直接进入正式库，旧条目标记失效并指向后继 ID。提级保留条目 ID 和旧路径引用。 |
+| **周整理与预热** | 整理器写回前复核当前条目和打开记录。记忆失效、归档或改标敏感后，预热会校验并刷新摘要。 |
+| **多设备同步** | 在独立记忆仓库的 `main` 分支同步。提交和推送前校验 Git 中的条目与更正引用，拉取后刷新本地索引。 |
+| **检索与使用统计** | `--tag` 匹配完整标签，支持中文短词和口语问法。搜索展示和全文打开分别计入 `shown` 与 `opened`，打开记录参与排序与整理。 |
+
 ### v2.3 新增（检索质量 + 治理卫生，2026-10-26）
 
 > 背景：旧检索把整串查询当 FTS `AND`，且 trigram 分词对 2 字中文失效——**多词不连续、2 字词、自然语言整句一律零结果**（实测 20 个真实查询里 10 个查不到东西）。
@@ -36,11 +44,11 @@
 | **弱命中告警** | 最高分 <50 时显式提示“词法未找到可确认的记忆”，建议换词或 `--synthesize`（不假装命中） |
 | **经验适用边界** | `--applies "Windows GBK 控制台"` → frontmatter `applies_to` → 检索显示 `⚠适用边界`；防止经验被照搬到不同环境 |
 | **访问反馈闭环** | 检索命中即计 `hits`（此前只有 `get` 计数，排序用的信号几乎恒为 0）；`rebuild_index` 按 uid 备份并回填 `hits/last_accessed`（此前每次重建都清零） |
-| **health 死重可见** | 新增“从未被检索 N/M 条”指标（当前 557/559），可据此判断哪些记忆是死重 |
+| **health 治理指标** | 当时新增“从未被检索 N/M 条”指标，用于评估条目使用情况 |
 | **治理清单幂等化** | `CONFLICTS.md` 从“每次追加”改“整篇重写”（实测 259,637 字节/2195 行 → 35 行），且不入库——多设备不再因追加型生成物冲突 |
 | **检索单一真相源** | 抽出 `memory_tool.search_items()`，CLI 与 `daemon.py` 共用；此前 daemon 复制粘贴了一份旧逻辑，CLI 改进在 HTTP 路径不生效 |
 
-> **已评估并放弃**：本地语义向量混合检索（fastembed + bge-small-zh）——实测召回@5 0.93→0.92、top1 14/16→13/16、4/4 改述查询排序不翻转、单次耗时 0.3s→3.3s 且增 91MB 模型，无增益故不上。详见 `lessons/patterns/20261026-110541-*`。
+> 本地语义向量混合检索的历史评测见[检索评分 ADR](docs/adr/0007-retrieval-scoring.md)。
 
 ### v2.2 新增（一致性防线）
 
@@ -55,7 +63,7 @@
 | **health 治理指标** | 新增「同主题多版本 N 组 / 待复核冲突 M 条」，脏数据率可见 |
 | **consolidate 三路查重** | 完全同名 + 近同名（2-gram≥0.9）+ conflicts 字段非空；auto 模式也写 CONFLICTS.md（冷路径闭环，v2.3 起整篇重写+不入库） |
 | **每周自动维护** | daemon 内置 maintenance 线程：每 7 天自动 consolidate auto，发现重复经飞书桥提醒 |
-| **设备维度（多设备共享库）** | 写入自动打 `device:<设备名>`（config.json device.name）+ `scope:device/global`（按正文环境特征推断）；检索标注 🖥️他机经验/来源不明 + `--device local|<name>` 过滤；PRELOAD 过滤他机专属；supersede 建议排除他机条目（防跨设备伪冲突互相覆写）；存量迁移 `scripts/backfill_device_tags.py` |
+| **设备维度（多设备共享库）** | 写入自动打 `device:<设备名>`（config.json device.name）和 `scope:device/global`。检索可用 `--device local` 或 `--device <name>` 筛选。PRELOAD 排除他机专属条目。存量迁移见 `scripts/backfill_device_tags.py`。 |
 
 ### v2.1 新增
 
@@ -74,17 +82,17 @@
 | **三层安全网** | 写前拦截（Block 拒绝 / Mark 自动 secret）→ 周扫补检 → pre-commit 闸门 | ADR-0002 |
 | **双信号生命周期** | 更新 + 读取双信号决定冷热；衰减归档、使用复活 | ADR-0003 |
 | **本地 daemon** | 常驻 HTTP :8123，写入 ~100ms（v1 的 1.3s）；同时承载 PRELOAD + 飞书桥 | ADR-0004 |
-| **PRELOAD 索引** | pinned 常驻 + **常用（按真实 hits 排序）** + 近 7 天动态，≤200 行 / ≤14 KB | ADR-0004 / 0008 |
-| **常驻摘要** | `PRELOAD_SUMMARY.md`：`v1` + User Profile / preferences / General Tips / What's in Memory，≤9 KB，pi 扩展每轮自动注入；**计划任务每天 08:30 自动刷新**（`--if-stale` 无变化跳过） | ADR-0008 |
-| **收件箱 inbox** | `capture`/daemon `add` 默认落 `bank/inbox/`，可检索不进注入层，`consolidate auto` 复查后提级 | ADR-0008 |
-| **使用信号** | hits/last_accessed 真实值只在 `INDEX.db`，排序/衰减统一走 `usage_signals()` | ADR-0003 / 0008 |
+| **PRELOAD 索引** | 提供置顶、常用和近 7 天条目的导航。常用条目按全文打开次数排序。 | ADR-0004 / 0008 |
+| **常驻摘要** | `PRELOAD_SUMMARY.md` 汇总用户资料、偏好、经验和主题。生成预热索引时校验摘要的证据清单。 | ADR-0008 |
+| **收件箱 inbox** | 普通 `capture` 和 daemon `add` 默认写入 `bank/inbox/`。条目可检索，由 `consolidate auto` 复查提级后参与会话预热。 | ADR-0008 |
+| **使用信号** | 展示和打开统计存于本机 `INDEX.db`。每台设备用自己的打开记录判断条目使用情况。 | ADR-0003 / 0008 |
 | **综合检索** | `search --synthesize`：LLM 回答强制带 `[来源:path]`，无记录明说 | ADR-0005 |
 | **Skill 草稿** | CANDIDATES 命中 → 自动生成 SKILL.md 草稿（candidates/），人工启用 | ADR-0001 |
 | **溯源标签** | add/capture 自动附加 `project:<git根目录>` + `agent:<来源>`，检索 `--tag project:xxx` 精确过滤；零子进程零 LLM | ADR-0006 |
 | **更正流** | `--supersedes <旧条目>` 一步完成写入新条 + 旧条目标失效并指回；检索不再返回错误旧条 | ADR-0006 |
 | **consolidate 统一入口** | `memory_tool.py consolidate` 委托周整理，subprocess+超时有界执行，永不挂起 | ADR-0006 |
 
-**性能红线**：热路径（add/search/get）零 LLM、零网络，仅本地正则/SQL；LLM 只出现在 consolidate 周整理与 synthesize 冷路径（ADR-0005）。
+常规 `add`、`search` 和 `get` 在本机执行。综合检索、LLM 整理和蒸馏摘要可按配置调用外部模型。见[热路径设计](docs/adr/0005-llm-never-in-hot-path.md)。
 
 ## 目录结构
 
@@ -109,92 +117,115 @@ AgentMemory\
     memory_tool.py       ← add/capture/search/get/update/archive/list/health/consolidate
     daemon.py            ← 本地常驻服务（快速写入 + PRELOAD + 飞书桥）
     build_preload.py     ← PRELOAD 索引生成器（pinned + 常用 + 近 7 天）
-    build_summary.py     ← 常驻摘要生成器（LLM 冷路径；LLM 挂了保留旧文件）
-    refresh-summary.bat  ← 定时任务入口（--if-stale + 重建索引）
+    build_summary.py     ← 常驻摘要生成器（支持规则摘要与 LLM 蒸馏）
+    refresh-summary.bat  ← Windows 定时任务入口（刷新摘要和预热索引）
     register-summary-task.ps1 ← 注册 AgentMemory-summary-refresh 计划任务（幂等）
     infer.py             ← 类型/分类/tags 启发式推断（热路径零 LLM）
     security_rules.py    ← 敏感规则库（Block/Mark 两级，三层防线共用）
     consolidate.py       ← 周整理：双信号衰减/去重/补扫/冲突/草稿
     build_index.py       ← 重建 SQLite 索引
+    sync_memory.py       ← Git 同步与本地索引对账
     install.py           ← 一键部署 + 自测 + 注册 SKILL
     package_template.py  ← 分发模板打包
-  docs\adr\              ← 架构决策记录（0001~0005）
+  docs\adr\              ← 架构决策记录
   docs\architecture.html ← 架构白皮书（静态文档）
   docs\architecture-diagram.html ← 交互式架构图（archify 生成，含引导视角）
   docs\architecture-diagram.json ← 架构图源规格（改此文件后重新渲染）
   hooks\pre-commit       ← 提交前敏感闸门
-  tests\                 ← 自测（28 项）
+  tests\                 ← 回归测试
 ```
 
 ## 快速开始
 
-首次安装可运行 `python scripts/install.py --agent none`。完整隔离回归入口为 `python scripts/run_tests.py`。
+安装需要 Python 3.8+ 和 Git。以下命令在 AgentMemory 根目录运行。将 `--agent none` 换成 `--agent codex` 可注册 Codex 的记忆技能。
 
 ```bash
-# 健康状态
+python scripts/install.py --agent none
 python scripts/memory_tool.py health
 
-# 极简写入（一句话降级：title=首句，type/category/tags 自动推断）
-python scripts/memory_tool.py add "河网密度=水系总长/流域面积，规范公式"
+# 写入正式库，再检索并查看结果字段
+python scripts/memory_tool.py add --title "河网密度" --body "河网密度等于水系总长除以流域面积" --category knowledge --tags "hydrology"
+python scripts/memory_tool.py search "河网密度" --tag "hydrology" --json
 
-# 自动捕获（agent 会话中用；永不交互，写前安全拦截；自动附 project/agent 溯源标签）
-python scripts/memory_tool.py capture --body "今天踩坑：Excel 打开大断面 CSV 时编码要用 utf-8-sig"
-
-# 更正旧记忆（发现以前记错了：写更正 + 旧条自动标失效并指回，检索不再返回错误旧条）
-python scripts/memory_tool.py capture --body "更正：xxx 实际是 yyy" --supersedes lessons/failures/旧条目.md
-
-# 记录经验适用边界（防照搬到不同环境）
-python scripts/memory_tool.py capture --body "GBK 控制台 print('✓') 会崩" --applies "Windows GBK 控制台"
-
-# 搜索（本地词法检索，零 token、零 LLM）
-python scripts/memory_tool.py search "水位基面"
-python scripts/memory_tool.py search "基面 换算 水位"        # 多词不连续也命中（不必词序相邻）
-python scripts/memory_tool.py search "水位基面换算怎么做" --synthesize   # 综合回答（LLM，结论带来源）
-
-# 读取全文（刷新 last_accessed；secret 需 --force）
-python scripts/memory_tool.py get bank/knowledge/xxx.md
-
-# 更新：改类型 / 钉住常驻 / 失效 / 沿革链
-python scripts/memory_tool.py update <path> --type fact --pin true --invalidate --supersede bank/xxx.md
-
-# 本地 daemon（推荐常驻：写入 ~100ms，替代每次 1.3s 的进程启动）
-python scripts/daemon.py --port 8123
-curl -X POST http://127.0.0.1:8123/memory -H "Content-Type: application/json" -d '{"cmd":"add","body":"...","auto":true}'
-
-# 注入层（会话启动由 pi 扩展自动完成；以下仅调试/手动补跑时用）
-python scripts/build_summary.py        # 常驻摘要（--offline 强制规则版；--if-stale 无变化跳过）
-python scripts/build_preload.py        # 预热索引
-cmd /c scripts\refresh-summary.bat     # 定时任务同款：摘要(if-stale) + 索引
-
-# 每周整理（auto=规则零成本；llm=提炼/冲突/补扫/草稿）
-# v2.1 起从 memory_tool 统一入口进（subprocess+超时，永不挂起）
-python scripts/memory_tool.py consolidate --mode auto
-python scripts/memory_tool.py consolidate --mode llm
+# 普通捕获进入收件箱，使用 --applies 记录经验的适用场景
+python scripts/memory_tool.py capture --body "Excel 打开 CSV 时使用 UTF-8 BOM 可帮助识别编码" --applies "Excel 打开 CSV"
 ```
+
+### 读取、更正与项目检索
+
+用搜索结果的 `path` 或条目 ID 替换下面的 `knowledge/旧条目.md`。该路径相对于 `bank/`。更正后，可用旧记录里的 `superseded_by` 读取后继。
+
+```bash
+python scripts/memory_tool.py get "knowledge/旧条目.md"
+python scripts/memory_tool.py update "knowledge/旧条目.md" --type fact --pin true
+python scripts/memory_tool.py capture --title "河网密度单位" --body "水系总长用千米、流域面积用平方千米时，河网密度的单位为每千米" --category knowledge --supersedes "knowledge/旧条目.md"
+
+# 将 project:demo 换成实际项目标签
+python scripts/memory_tool.py search "断面怎么做排频" --tag "project:demo"
+python scripts/memory_tool.py search "水位基面换算怎么做" --synthesize
+```
+
+全文读取会记录一次打开。`secret` 条目需要在 `get` 时明确传入 `--force`。自动化更正可用同一个 `--operation-id` 和相同参数重试。配置模型后，`--synthesize` 可生成带来源的综合回答。
+
+### 会话预热与后台维护
+
+```bash
+# 会话开始时刷新预热索引，并校验常驻摘要
+python scripts/build_preload.py
+
+# 手动生成规则摘要
+python scripts/build_summary.py --offline
+
+# 整理收件箱和冷条目，配置模型后可用 llm 模式
+python scripts/memory_tool.py consolidate --mode auto
+
+# 启动本地常驻服务
+python scripts/daemon.py --port 8123
+```
+
+daemon 启动后，可在另一个 Bash 窗口调用 HTTP 接口。
+
+```bash
+curl -X POST http://127.0.0.1:8123/memory -H "Content-Type: application/json" -d '{"cmd":"add","body":"记忆正文","auto":true}'
+```
+
+### 多设备同步
+
+将 `bank/` 配置为独立 Git 仓库，检出 `main` 并让 `origin` 指向私有远程。在 `bank/.gitignore` 中排除本地收件箱 `inbox/` 和索引 `INDEX.db*`。升级前留在收件箱的已关联更正，可在原设备整理后再同步。见[多设备同步指南](docs/multi-device-sync.md)和[记忆库升级与验证](docs/lifecycle-upgrade.md)。
+
+```bash
+# 首次发布或双向同步
+python scripts/sync_memory.py full
+
+# 只更新本机副本
+python scripts/sync_memory.py pull
+```
+
+开发验证可运行 `python scripts/run_tests.py`。检索基准可运行 `python scripts/benchmark_search.py --size 512 --repeats 5`，在临时库测量 Recall@5、无答案误报和 P95 查询延迟。
 
 ## 配置
 
-见 `config.json`：
+安装器以配置模板初始化本机 `config.json`。[配置模板](config.example.json)
 
 - `consolidate.llm` — 周整理 LLM（DeepSeek，key 放 `.env` 的 `DEEPSEEK_API_KEY`）
 - `synthesize.llm` — 综合检索 LLM（可复用同一 key）
-- `daemon` — 端口 / PRELOAD 预算（默认 :8123 / 200 行 / 7 天）；摘要预算走环境变量
-  `AGENTMEMORY_SUMMARY_BUDGET_BYTES`（默认 9000）、`AGENTMEMORY_INJECT_INDEX=0` 只注入摘要
+- `daemon.port` 设置本地服务端口，默认为 8123。
+- `AGENTMEMORY_PRELOAD_BUDGET_BYTES` 和 `AGENTMEMORY_SUMMARY_BUDGET_BYTES` 分别设置预热索引和摘要的字节预算。默认分别为 14000 和 9000。
 - `feishu` — 飞书桥（app_id / app_secret / chat_id；配好后 `daemon --with-bridge` 启用，飞书里发 `记：xxx` / `查：xxx`）
 
 ## 安全说明（三道防线，ADR-0002）
 
 1. **写前拦截**：凭证类（`sk-`/`AKIA`/`ghp_`/私钥/Bearer）→ **拒绝写入**；敏感类（内网 IP/手机号/邮箱/Cookie）→ **自动标记 secret**（摘要隐藏、get 需 `--force`、不发给 LLM、不进 PRELOAD）
 2. **周扫补检**：`consolidate --mode llm` 对近 7 天条目规则补扫，漏网的自动标 secret
-3. **提交闸门**：git pre-commit 钩子全量扫描，Block 级命中拒绝提交；误报时 `git commit --no-verify` 绕过
-4. `.env` 已三重防护：gitignore + 权限收紧 + 代码不打印 key；同步/备份时排除 `.env`
-5. **LLM 数据边界**：secret 条目绝不发送给 LLM；`--mode llm` 只发送近 7 天非 secret 条目
+3. **提交闸门** Git 的 pre-commit 钩子扫描已暂存的文件，命中 Block 级规则时拒绝提交。
+4. `.env` 由项目的 `.gitignore` 排除，适合保存本机模型密钥。
+5. **LLM 数据边界** 综合检索、整理和摘要生成会排除标记为 `secret` 的记忆。
 
 ## 可移植性
 
 - 纯 Python 标准库（sqlite3 / json / 自写 markdown 解析），Python 3.8+ 即可
-- 脚本用自身位置推导根目录，无绝对路径依赖
-- `bank/` 是 git 仓库：可回滚、可 clone、可局域网共享
+- Python CLI 从脚本位置定位记忆库。附带的 Windows 定时任务示例使用 `D:/AgentMemory` 安装路径。
+- `bank/` 可配置为独立的 Git 仓库，用于版本恢复和设备间同步。
 - 迁移：整个目录复制到新机器 → `python scripts/build_index.py` 重建索引
 - 分发：`python scripts/package_template.py` 生成不含个人记忆的模板 zip
 
