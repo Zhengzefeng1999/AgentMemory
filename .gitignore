@@ -47,3 +47,6 @@ summary.log
 # Installed skill contains the local absolute path
 /integrations/codex/memory-bank/
 /PRELOAD*.lock
+# 打包产物（package_skill.py 生成，随时可重建；注意 dist/ 下手工发布的
+# AgentMemory-Template-v*.zip 是入库的，所以只忽略 skill 子目录）
+/dist/skill/
