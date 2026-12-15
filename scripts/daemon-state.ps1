@@ -16,7 +16,9 @@
 
 param(
     [int]$Port = 8123,
-    [string]$Root = 'D:\AgentMemory',
+    # default to the repository this script lives in, so the packaged copy works
+    # without editing a hard-coded path
+    [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [switch]$WriteStamp
 )
 

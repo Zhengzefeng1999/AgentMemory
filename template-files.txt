@@ -27,6 +27,7 @@ scripts/build_index.py
 scripts/build_preload.py
 scripts/build_summary.py
 scripts/consolidate.py
+scripts/daemon-state.ps1
 scripts/daemon.py
 scripts/infer.py
 scripts/install.py

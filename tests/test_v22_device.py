@@ -66,7 +66,7 @@ except Exception:
 check(f"① 通用经验 → scope:global + device:{LOCAL_DEV}", ok, out2[:300])
 
 rc, out, err = run("add", "--title", f"{MARK}环境经验本机Anaconda", "--category", "knowledge",
-                   "--body", f"{MARK} 本机 F:\\Anaconda3 缺 JPEG 编码器。", "--auto")
+                   "--body", f"{MARK} 本机 E:\\Anaconda3 缺 JPEG 编码器。", "--auto")
 rc2, out2, err2 = run("search", "Anaconda", "--json")
 ok = False
 try:

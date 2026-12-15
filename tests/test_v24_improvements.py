@@ -171,7 +171,7 @@ def test_memory_tool_and_daemon():
     check("强设备特征 ThinkBook → scope:device",
           mt.infer_scope("出图链路", "任务发给 ThinkBook 节点执行", "projects") == "scope:device")
     check("本机+盘符 → scope:device",
-          mt.infer_scope("本机环境坑", "本机 F:\\Anaconda3 缺包", "failures") == "scope:device")
+          mt.infer_scope("本机环境坑", "本机 E:\\Anaconda3 缺包", "failures") == "scope:device")
 
     # 6) sync_memory.device_name() 复用 config.json device.name
     check("sync_memory.device_name() 等于 config device.name",
