@@ -35,6 +35,8 @@ daemon.err.log
 bank/
 # daemon 运行时日志（自动生成，不入库）
 daemon*.log
+# daemon 启动时的 scripts/ mtime 基线（start-daemon.bat 自动生成，不入库）
+daemon.start-stamp
 # 每日同步日志（daily-sync.bat 生成，不入库）
 sync.log
 # 蒸馏摘要（派生物，可随时重建；含个人画像，不入公开库）
